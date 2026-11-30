@@ -139,7 +139,7 @@ class RecordingTest {
     }
 
     @Test fun oneRecordingAtATimeAndNoStillsWhileRecording() = runBlocking<Unit> {
-        call("record", "action" to "start", "fps" to 30, "duration_ms" to 1_500)
+        call("record", "action" to "start", "fps" to 30, "duration_ms" to 600_000)
         val again = assertFailsWith<LookoutError> { call("record", "action" to "start") }
         assertEquals("recording_active", again.code)
         val still = assertFailsWith<LookoutError> { call("look", "detail" to "full") }
@@ -149,7 +149,7 @@ class RecordingTest {
         val done = call("wait_for", "condition" to "recording_done", "timeout_ms" to 30_000).json["recording"]!!.jsonObject
         assertEquals("stop", done["ended_by"]!!.jsonPrimitive.content)
         assertNull(done["truncated"])
-        assertEquals(1_500L, done["requested"]!!.jsonObject["duration_ms"]!!.jsonPrimitive.long, "a stopped recording reports the duration it did not reach")
+        assertEquals(600_000L, done["requested"]!!.jsonObject["duration_ms"]!!.jsonPrimitive.long, "a stopped recording reports the duration it did not reach, and 10 minutes is past the old 60 s cap")
     }
 
     @Test fun clipReturnsSheetsAndSingleFrames() = runBlocking<Unit> {

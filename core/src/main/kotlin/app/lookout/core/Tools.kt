@@ -351,7 +351,7 @@ class Tools(private val core: LookoutCore) {
             Param("action", PType.STRING, "What to do.", required = true, enum = listOf("start", "mark", "stop", "list")),
             Param("fps", PType.INTEGER, "For start: frames per second. Default 30. describe lists the rates this lens supports (usually 30 and 60)."),
             Param("resolution", PType.STRING, "For start: video size. Default 1080p.", enum = VideoResolution.entries.map { it.wire }),
-            Param("duration_ms", PType.INTEGER, "For start: length of the recording. Default ${Recordings.DEFAULT_DURATION_MS}, max ${Recordings.MAX_DURATION_MS}."),
+            Param("duration_ms", PType.INTEGER, "For start: length of the recording. Default ${Recordings.DEFAULT_DURATION_MS}, min ${Recordings.MIN_DURATION_MS}, no max. Free space on the phone is the limit."),
             Param("audio", PType.BOOLEAN, "For start: also record sound. Default false. Needs \"Allow sound recording\" in Setup on the phone."),
             roiParam.copy(description = "For start: the region that the motion score covers and that clip crops to by default. The video is never cropped."),
             Param("label", PType.STRING, "For start: a name for the recording. For mark: what you did, e.g. \"sent M106\"."),
@@ -1415,8 +1415,8 @@ class Tools(private val core: LookoutCore) {
             "start" -> {
                 if (core.paused.value) throw LookoutError("paused", 503, "Lookout is paused on the phone")
                 val duration = a.long("duration_ms") ?: Recordings.DEFAULT_DURATION_MS
-                if (duration !in 500..Recordings.MAX_DURATION_MS) {
-                    throw LookoutError("invalid_param", 400, "duration_ms must be 500..${Recordings.MAX_DURATION_MS}")
+                if (duration < Recordings.MIN_DURATION_MS) {
+                    throw LookoutError("invalid_param", 400, "duration_ms must be at least ${Recordings.MIN_DURATION_MS}")
                 }
                 val audio = a.bool("audio") == true
                 if (audio) rec.checkAudio()
@@ -2401,7 +2401,6 @@ class Tools(private val core: LookoutCore) {
                     put("resolutions", LookoutJson.encodeToJsonElement(it.resolutions))
                 }
                 put("audio", core.recordings.audioAvailable)
-                put("max_duration_ms", Recordings.MAX_DURATION_MS)
                 core.recordings.activeId?.let { put("active", it) }
                 put("count", core.recordings.list().size)
             }

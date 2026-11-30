@@ -577,7 +577,7 @@ class Recordings(
     private fun unsupported() = LookoutError("recording_unsupported", 501, "This camera source cannot record video")
 
     companion object {
-        const val MAX_DURATION_MS = 60_000L
+        const val MIN_DURATION_MS = 500L
         const val DEFAULT_DURATION_MS = 10_000L
         const val MAX_BYTES = 2_000_000_000L
         const val MAX_RECORDINGS = 50
