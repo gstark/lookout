@@ -86,6 +86,7 @@ class LookoutCore(
     val guided = GuidedRequests(clock)
     val pointer = Pointer(clock)
     val captions = Captions(clock)
+    val agentView = AgentViews(clock)
     val phoneGrid = PhoneGrid(events, human, sleep, clock)
     val clients = ClientState(kv)
     val recordings = Recordings(
@@ -166,6 +167,7 @@ class LookoutCore(
         sleep.release()
         captions.clear()
         pointer.clear()
+        agentView.clear()
         sleepIfDue()
     }
 

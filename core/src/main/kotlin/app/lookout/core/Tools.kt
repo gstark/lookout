@@ -581,7 +581,9 @@ class Tools(private val core: LookoutCore) {
             }
         }
         // A person holds the phone for a guided look, so the exposure is kept short while the guide shows.
-        return if (guide == null) take(over) else guided(look, guide, a, ctx, over.merge(CameraSettings(handheld = true)), steady = true) { take(CameraSettings()) }
+        return core.agentView.during(over.zoom, roi?.rect) {
+            if (guide == null) take(over) else guided(look, guide, a, ctx, over.merge(CameraSettings(handheld = true)), steady = true) { take(CameraSettings()) }
+        }
     }
 
     /** The guide of a guided shot: the text and example image shown on the phone, and how long to wait. */
@@ -850,6 +852,10 @@ class Tools(private val core: LookoutCore) {
         guardImage()
         val roi = resolveRoi(a.raw("roi"))
         val over = (roi?.defaults?.toSettings() ?: CameraSettings()).merge(CameraSettings(lens = a.string("lens")))
+        return core.agentView.during(over.zoom, roi?.rect) { read(reader, roi, over, a, ctx) }
+    }
+
+    private suspend fun read(reader: TextReader, roi: RoiRef?, over: CameraSettings, a: Args, ctx: CallContext): CapResult {
         a.long("duration_ms")?.let { return sampleValues(reader, roi, over, it, a) }
         val useStill = a.string("source") != "frame" && !core.recordings.isRecording
         return core.session.use {

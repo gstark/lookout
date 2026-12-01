@@ -9,6 +9,7 @@ import android.view.HapticFeedbackConstants
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -76,6 +77,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -83,6 +85,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -322,6 +325,7 @@ private fun PreviewPane(rt: Runtime, flash: Float, gotIt: Float, fit: NRect?, to
     var pending by remember { mutableStateOf<NRect?>(null) }
     val marks by core.pointer.current.collectAsState()
     val caption by core.captions.current.collectAsState()
+    val agentView by core.agentView.current.collectAsState()
     val measurer = rememberTextMeasurer()
     val pulse by rememberInfiniteTransition(label = "point").animateFloat(
         initialValue = 1f, targetValue = 0.45f, label = "marks",
@@ -339,6 +343,20 @@ private fun PreviewPane(rt: Runtime, flash: Float, gotIt: Float, fit: NRect?, to
         delay((until - System.currentTimeMillis()).coerceAtLeast(0))
         core.captions.clear(c.id)
     }
+    LaunchedEffect(agentView) {
+        val v = agentView ?: return@LaunchedEffect
+        val until = v.untilMs ?: return@LaunchedEffect
+        delay((until - System.currentTimeMillis()).coerceAtLeast(0))
+        core.agentView.clear(v.id)
+    }
+    // The preview zooms into the part of the scene the agent looks at. The frame zoom matters: a call
+    // that zooms the camera gets frames at the old zoom first, and the camera goes back after the call.
+    val frameZoom = frame?.camera?.zoom ?: 1.0
+    val region = agentView?.regionIn(frameZoom)
+    val zoomSpec = tween<Float>(400)
+    val viewX by animateFloatAsState(region?.x?.toFloat() ?: 0f, zoomSpec, label = "viewX")
+    val viewY by animateFloatAsState(region?.y?.toFloat() ?: 0f, zoomSpec, label = "viewY")
+    val viewSize by animateFloatAsState(region?.w?.toFloat() ?: 1f, zoomSpec, label = "viewSize")
 
     val bitmap: Bitmap? = (frame?.image as? BitmapImg)?.bitmap
     val aspect = bitmap?.let { it.width.toFloat() / it.height } ?: (4f / 3f)
@@ -349,88 +367,105 @@ private fun PreviewPane(rt: Runtime, flash: Float, gotIt: Float, fit: NRect?, to
         sizing.clip(RoundedCornerShape(10.dp)).background(Color.Black)
             .border(BorderStroke(6.dp, border), RoundedCornerShape(10.dp)),
     ) {
-        if (bitmap != null) {
-            Image(bitmap.asImageBitmap(), contentDescription = "Camera preview", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
-        } else {
-            Text(
-                "Waiting for the camera…",
-                color = Color.White, modifier = Modifier.align(Alignment.Center).padding(16.dp), textAlign = TextAlign.Center,
-            )
+        Box(
+            Modifier.fillMaxSize().graphicsLayer {
+                transformOrigin = TransformOrigin(0f, 0f)
+                scaleX = 1f / viewSize
+                scaleY = 1f / viewSize
+                translationX = -viewX * size.width / viewSize
+                translationY = -viewY * size.height / viewSize
+            },
+        ) {
+            if (bitmap != null) {
+                Image(bitmap.asImageBitmap(), contentDescription = "Camera preview", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+            } else {
+                Text(
+                    "Waiting for the camera…",
+                    color = Color.White, modifier = Modifier.align(Alignment.Center).padding(16.dp), textAlign = TextAlign.Center,
+                )
+            }
+            Canvas(
+                Modifier.fillMaxSize().pointerInput(editing) {
+                    if (!editing) return@pointerInput
+                    detectDragGestures(
+                        onDragStart = { dragStart = it; dragEnd = it },
+                        onDrag = { change, _ -> dragEnd = change.position },
+                        onDragEnd = {
+                            val s = dragStart
+                            val e = dragEnd
+                            if (s != null && e != null && abs(e.x - s.x) > 12 && abs(e.y - s.y) > 12) {
+                                pending = NRect.clamped(
+                                    (min(s.x, e.x) / size.width).toDouble(), (min(s.y, e.y) / size.height).toDouble(),
+                                    (abs(e.x - s.x) / size.width).toDouble(), (abs(e.y - s.y) / size.height).toDouble(),
+                                )
+                            }
+                            dragStart = null
+                            dragEnd = null
+                        },
+                    )
+                },
+            ) {
+                if (showGrid) {
+                    val g = GridSpec.DEFAULT
+                    for (c in 1 until g.cols) drawLine(Color.White.copy(alpha = 0.5f), Offset(size.width * c / g.cols, 0f), Offset(size.width * c / g.cols, size.height))
+                    for (r in 1 until g.rows) drawLine(Color.White.copy(alpha = 0.5f), Offset(0f, size.height * r / g.rows), Offset(size.width, size.height * r / g.rows))
+                }
+                fit?.let { f ->
+                    val tl = Offset((f.x * size.width).toFloat(), (f.y * size.height).toFloat())
+                    val box = Size((f.w * size.width).toFloat(), (f.h * size.height).toFloat())
+                    drawRect(Color.Black.copy(alpha = 0.6f), tl, box, style = Stroke(14f))
+                    drawRect(ReadyGreen, tl, box, style = Stroke(8f))
+                }
+                rois.forEach { r ->
+                    drawRect(Color.Yellow, Offset((r.rect.x * size.width).toFloat(), (r.rect.y * size.height).toFloat()),
+                        Size((r.rect.w * size.width).toFloat(), (r.rect.h * size.height).toFloat()), style = Stroke(3f))
+                }
+                val s = dragStart
+                val e = dragEnd
+                if (s != null && e != null) {
+                    drawRect(Blue, Offset(min(s.x, e.x), min(s.y, e.y)), Size(abs(e.x - s.x), abs(e.y - s.y)), style = Stroke(4f))
+                }
+                marks?.let { drawPointMarks(it.marks, measurer, pulse) }
+            }
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                if (showGrid) {
+                    val g = GridSpec.DEFAULT
+                    for (c in 0 until g.cols) for (r in 0 until g.rows) {
+                        Box(
+                            Modifier.offset(x = maxWidth * c / g.cols, y = maxHeight * r / g.rows).size(maxWidth / g.cols, maxHeight / g.rows),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                g.cellLabel(c, r), color = Color.White.copy(alpha = 0.8f), fontSize = 10.sp,
+                                modifier = Modifier.background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(3.dp)).padding(horizontal = 3.dp),
+                            )
+                        }
+                    }
+                }
+                rois.forEach { r ->
+                    Text(
+                        r.name, color = Color.Yellow, fontSize = 12.sp,
+                        modifier = Modifier.offset(x = maxWidth * r.rect.x.toFloat() + 4.dp, y = maxHeight * r.rect.y.toFloat() + 2.dp),
+                    )
+                }
+            }
         }
         recording?.let {
             if (it.state == "recording") RecordingBorder(it)
             RecordingPanel(it, Modifier.align(Alignment.BottomCenter))
         }
         if (showLevel) LevelOverlay()
-        Canvas(
-            Modifier.fillMaxSize().pointerInput(editing) {
-                if (!editing) return@pointerInput
-                detectDragGestures(
-                    onDragStart = { dragStart = it; dragEnd = it },
-                    onDrag = { change, _ -> dragEnd = change.position },
-                    onDragEnd = {
-                        val s = dragStart
-                        val e = dragEnd
-                        if (s != null && e != null && abs(e.x - s.x) > 12 && abs(e.y - s.y) > 12) {
-                            pending = NRect.clamped(
-                                (min(s.x, e.x) / size.width).toDouble(), (min(s.y, e.y) / size.height).toDouble(),
-                                (abs(e.x - s.x) / size.width).toDouble(), (abs(e.y - s.y) / size.height).toDouble(),
-                            )
-                        }
-                        dragStart = null
-                        dragEnd = null
-                    },
-                )
-            },
-        ) {
-            if (showGrid) {
-                val g = GridSpec.DEFAULT
-                for (c in 1 until g.cols) drawLine(Color.White.copy(alpha = 0.5f), Offset(size.width * c / g.cols, 0f), Offset(size.width * c / g.cols, size.height))
-                for (r in 1 until g.rows) drawLine(Color.White.copy(alpha = 0.5f), Offset(0f, size.height * r / g.rows), Offset(size.width, size.height * r / g.rows))
-            }
-            fit?.let { f ->
-                val tl = Offset((f.x * size.width).toFloat(), (f.y * size.height).toFloat())
-                val box = Size((f.w * size.width).toFloat(), (f.h * size.height).toFloat())
-                drawRect(Color.Black.copy(alpha = 0.6f), tl, box, style = Stroke(14f))
-                drawRect(ReadyGreen, tl, box, style = Stroke(8f))
-            }
-            rois.forEach { r ->
-                drawRect(Color.Yellow, Offset((r.rect.x * size.width).toFloat(), (r.rect.y * size.height).toFloat()),
-                    Size((r.rect.w * size.width).toFloat(), (r.rect.h * size.height).toFloat()), style = Stroke(3f))
-            }
-            val s = dragStart
-            val e = dragEnd
-            if (s != null && e != null) {
-                drawRect(Blue, Offset(min(s.x, e.x), min(s.y, e.y)), Size(abs(e.x - s.x), abs(e.y - s.y)), style = Stroke(4f))
-            }
-            marks?.let { drawPointMarks(it.marks, measurer, pulse) }
-        }
         Column(Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             marks?.text?.let { text -> PreviewCaption(text, Color.White) }
             // The agent's caption, in the yellow that its images use.
             caption?.let { PreviewCaption(it.text, Color(0xFFFFD60A)) }
         }
-        BoxWithConstraints(Modifier.fillMaxSize()) {
-            if (showGrid) {
-                val g = GridSpec.DEFAULT
-                for (c in 0 until g.cols) for (r in 0 until g.rows) {
-                    Box(
-                        Modifier.offset(x = maxWidth * c / g.cols, y = maxHeight * r / g.rows).size(maxWidth / g.cols, maxHeight / g.rows),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            g.cellLabel(c, r), color = Color.White.copy(alpha = 0.8f), fontSize = 10.sp,
-                            modifier = Modifier.background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(3.dp)).padding(horizontal = 3.dp),
-                        )
-                    }
-                }
-            }
-            rois.forEach { r ->
-                Text(
-                    r.name, color = Color.Yellow, fontSize = 12.sp,
-                    modifier = Modifier.offset(x = maxWidth * r.rect.x.toFloat() + 4.dp, y = maxHeight * r.rect.y.toFloat() + 2.dp),
-                )
-            }
+        region?.let { r ->
+            Text(
+                "Agent view ${"%.1f".format(frameZoom / r.w)}x", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.align(Alignment.BottomStart).padding(10.dp)
+                    .background(Blue.copy(alpha = 0.85f), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 3.dp),
+            )
         }
         if (held != null) {
             Text(
