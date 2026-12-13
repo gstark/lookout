@@ -54,6 +54,10 @@ class Runtime(private val app: Context) {
         textReader = MlKitTextReader(),
     )
 
+    init {
+        camera.onGravity = { g -> core.onGravity(g[0].toDouble(), g[1].toDouble(), g[2].toDouble()) }
+    }
+
     val running = MutableStateFlow(false)
     @Volatile var uiVisible = false
 

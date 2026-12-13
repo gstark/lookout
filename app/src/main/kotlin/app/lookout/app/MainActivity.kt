@@ -65,8 +65,11 @@ class MainActivity : ComponentActivity() {
                 if (s.keepScreenOn && !asleep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 // The screen faces the same way as the camera frames, so the preview matches what the agent sees.
-                requestedOrientation = if (s.orientation == FrameOrientation.LANDSCAPE) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                requestedOrientation = when (s.orientation) {
+                    FrameOrientation.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    FrameOrientation.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    FrameOrientation.REVERSE_LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                }
             }
         }
         lifecycleScope.launch {

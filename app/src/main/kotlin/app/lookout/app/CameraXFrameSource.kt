@@ -118,11 +118,14 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
     /** Called when the camera fails or another app takes it. */
     @Volatile var onLost: (String) -> Unit = {}
 
+    /** Called with raw device-axis gravity (x right, y top, z out of screen) as readings arrive. */
+    @Volatile var onGravity: (FloatArray) -> Unit = {}
+
     /** The service attaches itself; CameraX binds to its lifecycle. */
     fun attach(owner: LifecycleOwner?) {
         this.owner = owner
         // The sensor runs while the service runs, so describe has a tilt even with the camera closed.
-        if (owner != null) gravity.start(SensorManager.SENSOR_DELAY_NORMAL) else gravity.stop()
+        if (owner != null) gravity.start(SensorManager.SENSOR_DELAY_NORMAL) { gravity.raw()?.let(onGravity) } else gravity.stop()
         // Load the provider early, so describe can list the recording formats before the camera opens.
         if (owner != null && provider == null) {
             val future = ProcessCameraProvider.getInstance(context)
@@ -157,7 +160,11 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
     }
 
     override fun setOrientation(orientation: FrameOrientation) {
-        val r = if (orientation == FrameOrientation.LANDSCAPE) Surface.ROTATION_90 else Surface.ROTATION_0
+        val r = when (orientation) {
+            FrameOrientation.PORTRAIT -> Surface.ROTATION_0
+            FrameOrientation.LANDSCAPE -> Surface.ROTATION_90
+            FrameOrientation.REVERSE_LANDSCAPE -> Surface.ROTATION_270
+        }
         if (r == targetRotation) return
         targetRotation = r
         provider?.let { p -> runCatching { lenses = p.availableCameraInfos.map(::lensInfo) } }
@@ -373,6 +380,7 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
         return RecordingStarted(t0, w, h, spec.fps, TIME_PRECISION_MS, "mp4", videoCrop, audio = spec.audio, playbackFps = spec.playbackFps)
     }
 
+    @SuppressLint("RestrictedApi")
     private suspend fun startTimelapseRecording(spec: RecordSpec, file: File, onEnd: (RecordingEnd) -> Unit): RecordingStarted {
         val (vc, timelapse, videoCrop) = withContext(Dispatchers.Main) {
             val p = provider ?: throw LookoutError("camera_closed", 503, "Camera is not open")

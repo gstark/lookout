@@ -196,8 +196,8 @@ class Tools(private val core: LookoutCore) {
 
     val camera = Capability(
         "camera",
-        "Set lens, zoom, focus, torch or power mode for later calls.",
-        "Change persistent camera settings: lens, zoom, focus, AE and AWB lock, torch, exposure and power mode. " +
+        "Set lens, zoom, focus, torch, orientation or power mode.",
+        "Change persistent camera settings: lens, zoom, focus, AE and AWB lock, torch, exposure, orientation and power mode. " +
             "Returns the settings in effect; call it with no arguments to read them. The torch turns off when Lookout sleeps and stays off.",
         listOf(
             lensParam.copy(description = "Lens id from describe."),
@@ -207,6 +207,11 @@ class Tools(private val core: LookoutCore) {
             Param("awb_lock", PType.BOOLEAN, "Lock auto white balance."),
             Param("torch", PType.BOOLEAN, "Torch on or off."),
             Param("exposure_comp", PType.INTEGER, "Exposure compensation index."),
+            Param(
+                "orientation", PType.STRING,
+                "Camera and screen orientation: portrait, landscape (top left), or reverse_landscape (top right). Clears the stored scale.",
+                enum = FrameOrientation.entries.map { it.wire },
+            ),
             Param(
                 "mode", PType.STRING,
                 "Power mode. warm keeps the camera open (history, instant frames); cold opens it for each call; auto stays warm for 5 minutes after a call. " +
@@ -993,6 +998,10 @@ class Tools(private val core: LookoutCore) {
             val mode = if (m == "default") null else PowerMode.parse(m)
             core.updateSettings { it.copy(powerMode = mode) }
         }
+        a.string("orientation")?.let { o ->
+            if (core.recordings.isRecording) throw LookoutError("recording_active", 409, "The orientation cannot change while a recording runs")
+            core.setOrientation(FrameOrientation.parse(o))
+        }
         val s = CameraSettings(
             lens = a.string("lens"), zoom = a.double("zoom"), focus = a.focus("focus"),
             aeLock = a.bool("ae_lock"), awbLock = a.bool("awb_lock"), torch = a.bool("torch"), exposureComp = a.int("exposure_comp"),
@@ -1002,6 +1011,7 @@ class Tools(private val core: LookoutCore) {
         if (!s.isEmpty) core.applyCamera(s)
         return CapResult(buildJsonObject {
             put("settings", LookoutJson.encodeToJsonElement(core.cameraSettings))
+            put("orientation", core.settings.value.orientation.wire)
             put("mode", core.settings.value.powerMode?.wire ?: "default")
             put("effective_mode", core.session.effectiveMode().wire)
         })
@@ -1428,10 +1438,14 @@ class Tools(private val core: LookoutCore) {
                     throw LookoutError("invalid_param", 400, "duration_ms must be at least ${Recordings.MIN_DURATION_MS}")
                 }
                 val fps = a.double("fps") ?: DEFAULT_RECORD_FPS
+                if (!fps.isFinite() || fps <= 0.0) throw LookoutError("invalid_param", 400, "fps must be above 0")
                 val caps = rec.caps
-                val playbackFps = a.double("playback_fps") ?: if (caps != null && caps.isNativeFps(fps)) fps else Recordings.DEFAULT_PLAYBACK_FPS
+                val playbackFps = a.double("playback_fps") ?: if (caps == null || caps.isNativeFps(fps)) fps else Recordings.DEFAULT_PLAYBACK_FPS
+                if (!playbackFps.isFinite() || playbackFps < Recordings.MIN_FPS || playbackFps > Recordings.MAX_PLAYBACK_FPS) {
+                    throw LookoutError("invalid_param", 400, "playback_fps must be ${formatFps(Recordings.MIN_FPS)}..${formatFps(Recordings.MAX_PLAYBACK_FPS)}")
+                }
                 val spec = RecordSpec(fps, VideoResolution.parse(a.string("resolution") ?: VideoResolution.FHD.wire), a.bool("audio") == true, playbackFps)
-                rec.validate(spec)
+                if (caps != null) rec.validate(spec) else if (spec.audio) rec.checkAudio()
                 val roi = resolveRoi(a.raw("roi"))
                 val guide = guide(a, "record")
                 suspend fun start(): CapResult {

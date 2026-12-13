@@ -175,6 +175,26 @@ class ServerTest {
         assertEquals("number", recProps["playback_fps"]!!.jsonObject["type"]!!.jsonPrimitive.content)
     }
 
+    @Test fun cameraOrientationOverRestAndMcp() = app {
+        val set = client.put("/v1/camera") {
+            bearerAuth(token)
+            contentType(ContentType.Application.Json)
+            setBody("""{"orientation":"reverse_landscape"}""")
+        }
+        assertEquals(HttpStatusCode.OK, set.status, set.bodyAsText())
+        assertEquals("reverse_landscape", json(set.bodyAsText())["orientation"]!!.jsonPrimitive.content)
+        val desc = json(client.get("/v1/describe") { bearerAuth(token) }.bodyAsText())
+        assertEquals("reverse_landscape", desc["orientation"]!!.jsonPrimitive.content)
+
+        val tools = json(rpc("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}""").bodyAsText())["result"]!!.jsonObject["tools"]!!.jsonArray
+        val camProps = tools.first { it.jsonObject["name"]!!.jsonPrimitive.content == "camera" }
+            .jsonObject["inputSchema"]!!.jsonObject["properties"]!!.jsonObject
+        assertEquals(
+            listOf("portrait", "landscape", "reverse_landscape"),
+            camProps["orientation"]!!.jsonObject["enum"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+    }
+
     @Test fun waitForRecordingDoneClipOverRestAndSchemas() = app {
         val start = client.post("/v1/recordings") { bearerAuth(token); contentType(ContentType.Application.Json); setBody("""{"fps":30,"duration_ms":800}""") }
         assertEquals(HttpStatusCode.OK, start.status, start.bodyAsText())

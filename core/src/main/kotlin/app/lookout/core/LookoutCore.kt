@@ -23,6 +23,14 @@ import java.util.concurrent.atomic.AtomicInteger
 enum class FrameOrientation(val wire: String) {
     @kotlinx.serialization.SerialName("portrait") PORTRAIT("portrait"),
     @kotlinx.serialization.SerialName("landscape") LANDSCAPE("landscape"),
+    @kotlinx.serialization.SerialName("reverse_landscape") REVERSE_LANDSCAPE("reverse_landscape");
+
+    val isLandscape: Boolean get() = this == LANDSCAPE || this == REVERSE_LANDSCAPE
+
+    companion object {
+        fun parse(text: String): FrameOrientation = entries.firstOrNull { it.wire == text.trim().lowercase() }
+            ?: throw LookoutError("invalid_param", 400, "orientation must be one of ${entries.joinToString { it.wire }}")
+    }
 }
 
 @Serializable
@@ -42,6 +50,8 @@ data class LookoutSettings(
     val clickSound: Boolean = false,
     /** Fixed, so frames, ROIs and baselines do not change with the way the screen happens to face. */
     val orientation: FrameOrientation = FrameOrientation.PORTRAIT,
+    /** Switch orientation automatically after the phone rests steadily in a new orientation for a few seconds. */
+    val autoOrientation: Boolean = true,
     /** Accept connections that arrive over Tailscale, as well as the LAN. */
     val allowTailscale: Boolean = false,
     /** Allow agents to record sound with a video. Needs the microphone permission on the phone. */
@@ -87,6 +97,7 @@ class LookoutCore(
     val pointer = Pointer(clock)
     val captions = Captions(clock)
     val agentView = AgentViews(clock)
+    val orientationWatcher = OrientationWatcher(clock)
     val phoneGrid = PhoneGrid(events, human, sleep, clock)
     val clients = ClientState(kv)
     val recordings = Recordings(
@@ -187,11 +198,38 @@ class LookoutCore(
         events.add("camera", buildJsonObject { put("applied", LookoutJson.encodeToJsonElement(CameraSettings.serializer(), s)) })
     }
 
+    /** Explicitly switches orientation (from the phone UI or an agent) and keeps auto-rotate from fighting it. */
+    fun setOrientation(orientation: FrameOrientation) {
+        orientationWatcher.onExplicitOrientation(orientation)
+        updateSettings { it.copy(orientation = orientation) }
+    }
+
+    /** Quick toggle between portrait and landscape (picking left or right landscape from gravity when available). */
+    fun toggleLandscape() {
+        val next = if (_settings.value.orientation.isLandscape) FrameOrientation.PORTRAIT else orientationWatcher.preferredLandscape()
+        setOrientation(next)
+    }
+
+    /** Feeds a raw device gravity vector into [orientationWatcher] and auto-switches when held steadily. */
+    fun onGravity(gx: Double, gy: Double, gz: Double) {
+        val s = _settings.value
+        val blocked = recordings.isRecording || human.current.value != null || guided.active || sleep.asleep.value
+        val autoTarget = orientationWatcher.update(gx, gy, gz, s.orientation, s.autoOrientation, blocked)
+        if (autoTarget != null && autoTarget != s.orientation) {
+            updateSettings { it.copy(orientation = autoTarget) }
+        }
+    }
+
     fun updateSettings(change: (LookoutSettings) -> LookoutSettings) {
-        val next = change(_settings.value)
+        val prev = _settings.value
+        val next = change(prev)
         _settings.value = next
         kv.put(SETTINGS_KEY, LookoutJson.encodeToString(LookoutSettings.serializer(), next))
         applySettings(next)
+        if (next.orientation != prev.orientation) {
+            scale.clear()
+            events.add("orientation", buildJsonObject { put("orientation", next.orientation.wire) })
+        }
     }
 
     private fun applySettings(s: LookoutSettings) {

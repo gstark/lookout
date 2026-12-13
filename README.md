@@ -82,7 +82,7 @@ Lookout does not sleep while a wait, a recording or a question is active, or wit
 2. Open Lookout on the phone and allow the camera. Turn off battery optimization when the checklist asks.
 3. Install the skill where the agent runs: `npx skills add gstark/lookout`. Then ask the agent to find the phone and pair. "Discover and pair" below gives the steps.
 4. Give the phone a DHCP reservation on your router, so its address does not change. Setup shows the address.
-5. If the phone is mounted sideways, set Camera orientation to Landscape in Setup. The screen and the agent's frames then both face that way.
+5. If the phone is mounted sideways (in either landscape direction), Lookout prompts and switches automatically after resting steadily for a few seconds, or you can tap the Portrait/Landscape chip on the main screen, pick an orientation in Setup, or set `orientation` via the `camera` tool (`portrait`, `landscape`, `reverse_landscape`). The screen and the agent's frames both face that way.
 6. If you want agents to record sound with a video, turn on "Allow sound recording" in Setup.
 
 ## Use it over Tailscale

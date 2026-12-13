@@ -35,7 +35,7 @@ An image reply prints `file: <path>`. Open that file with your image reader to s
 
 The frame data is short. It has the camera fields (`lens`, `zoom`, `focus_mm`, `iso` and others) only when they changed since your last image, and the battery and thermal fields only at a warning level. Add `verbose=true` to `look` to get all of them. When focus is at the lens close limit, `look` adds `focus_at_limit: true` and a hint (`describe` gives each lens's `min_focus_mm`, `focal_length_mm`, `fov_h_deg` and `fov_v_deg`). Numbers have at most 3 decimals.
 
-The frame data has the phone tilt from the gravity sensor. `pitch_deg` is -90 when the lens looks straight down and 0 when it looks level. A true vertical line shows turned clockwise by `roll_deg`, so correct for it before you say that something is level or crooked. A `moved` event, or `camera_moved: true` from `diff`, means that the phone tilted more than 2°. It clears the stored scale, and saved regions and baselines can be out of line.
+The frame data has the phone tilt from the gravity sensor. `pitch_deg` is -90 when the lens looks straight down and 0 when it looks level. A true vertical line shows turned clockwise by `roll_deg`, so correct for it before you say that something is level or crooked. A `moved` event, or `camera_moved: true` from `diff`, means that the phone tilted more than 2°. It clears the stored scale, and saved regions and baselines can be out of line. If the phone is mounted sideways, switch orientation with `PUT /v1/camera orientation=landscape` (or `reverse_landscape`, or `portrait`), or use the Portrait/Landscape toggle or auto-rotate on the phone.
 
 | Goal | Command |
 | --- | --- |
@@ -61,6 +61,7 @@ The frame data has the phone tilt from the gravity sensor. `pitch_deg` is -90 wh
 | Ask for a close-up that fills part of the frame | `lookout look detail=full guide_text="Chip side up" guide_fit=C2:F5` |
 | Show the person where to act | `lookout api POST /v1/point marks='[{"shape":"arrow","at":"C3"}]' text="Press this button" buttons='["Done"]'` |
 | Label what you do in the images | `lookout api POST /v1/caption text="sent M106" duration_ms=5000` |
+| Switch camera to landscape | `lookout api PUT /v1/camera orientation=landscape` |
 | Fetch an image a reply links to | `curl -o frame.jpg "<image_url>"` |
 | Get JSON and a link, not the image | `lookout look inline=false` |
 | Finish, so the phone can sleep | `lookout api POST /v1/done` |

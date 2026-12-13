@@ -50,6 +50,9 @@ class GravityReader(context: Context) {
         device = null
     }
 
+    /** Raw device-axis gravity (up vector: x right, y toward top earpiece, z out of screen), or null before the first reading. */
+    fun raw(): FloatArray? = device?.copyOf()
+
     /**
      * The up vector in screen axes for [rotation] (a Surface.ROTATION_* value): x to the right,
      * y to the top, z out of the screen. Null before the first reading.

@@ -115,6 +115,7 @@ import app.lookout.core.Marks
 import app.lookout.core.NRect
 import app.lookout.core.PointMark
 import app.lookout.core.PowerMode
+import app.lookout.core.OrientationSuggestion
 import app.lookout.core.RecordingInfo
 import app.lookout.core.formatFps
 import app.lookout.core.Roi
@@ -236,6 +237,7 @@ fun MainScreen(rt: Runtime, checklist: List<Check>, actions: MainActions) {
                 Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (missing.isNotEmpty()) Checklist(missing, actions.fixCheck)
                     guidePanel()
+                    OrientationBanner(core)
                     PreviewChips(rt, toggles)
                     controls()
                     RoiList(rt)
@@ -247,6 +249,7 @@ fun MainScreen(rt: Runtime, checklist: List<Check>, actions: MainActions) {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (missing.isNotEmpty()) Checklist(missing, actions.fixCheck)
                 PreviewPane(rt, flash.value, gotIt.value, guide?.fit, toggles, fitHeight = false)
+                OrientationBanner(core)
                 PreviewChips(rt, toggles)
                 guidePanel()
                 controls()
@@ -494,20 +497,59 @@ private fun PreviewCaption(text: String, color: Color) {
     )
 }
 
-/** Shows what is being recorded and counts down to the end, then shows the analysis. */
-/** The chips that switch the preview overlays and the torch. */
+private fun orientationLabel(o: FrameOrientation): String = when (o) {
+    FrameOrientation.PORTRAIT -> "Portrait"
+    FrameOrientation.LANDSCAPE -> "Landscape"
+    FrameOrientation.REVERSE_LANDSCAPE -> "Landscape (flipped)"
+}
+
+/** Shown when the phone rests steadily in a different orientation, letting the person confirm or keep the current one. */
+@Composable
+private fun OrientationBanner(core: LookoutCore) {
+    val s: OrientationSuggestion = core.orientationWatcher.suggestion.collectAsState().value ?: return
+    val targetName = orientationLabel(s.target)
+    val autoInMs = s.autoInMs
+    Card(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                if (autoInMs != null) "Rotating to $targetName in ${(autoInMs / 1000L + 1L).coerceAtLeast(1L)} s"
+                else "Switch to $targetName?",
+                Modifier.weight(1f),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            OutlinedButton(onClick = { core.orientationWatcher.dismiss() }) { Text("Keep") }
+            Button(onClick = { core.setOrientation(s.target) }) { Text("Rotate") }
+        }
+    }
+}
+
+/** The chips that switch the preview overlays, orientation and the torch. */
 @Composable
 private fun PreviewChips(rt: Runtime, toggles: PreviewToggles) {
     val core = rt.core
     val latestEvent by core.events.latestId.collectAsState()
+    val settings by core.settings.collectAsState()
+    val recording by core.recordings.current.collectAsState()
     // An agent can also switch the torch, and that adds an event, so read the state again on each event.
     val torchOn = remember(latestEvent) { core.cameraSettings.torch == true }
     val scope = rememberCoroutineScope()
     val gridOn by core.phoneGrid.since.collectAsState()
+    val isLandscape = settings.orientation.isLandscape
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         FilterChip(selected = gridOn != null, onClick = { core.phoneGrid.set(gridOn == null) }, label = { Text("Grid 8x6") })
         FilterChip(selected = toggles.showLevel, onClick = { toggles.showLevel = !toggles.showLevel }, label = { Text("Level") })
         FilterChip(selected = torchOn, onClick = { scope.launch { runCatching { core.applyCamera(CameraSettings(torch = !torchOn)) } } }, label = { Text("Light") })
+        FilterChip(
+            selected = isLandscape,
+            enabled = recording == null,
+            onClick = { core.toggleLandscape() },
+            label = { Text(if (isLandscape) "Landscape" else "Portrait") },
+        )
         FilterChip(selected = toggles.editing, onClick = { toggles.editing = !toggles.editing }, label = { Text(if (toggles.editing) "Drag to draw ROI" else "Edit ROIs") })
     }
 }
@@ -876,12 +918,13 @@ private fun SetupSheet(rt: Runtime, s: LookoutSettings, actions: MainActions, on
             }
             HorizontalDivider()
             Text("Camera orientation", fontWeight = FontWeight.SemiBold)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 FrameOrientation.entries.forEach { o ->
-                    FilterChip(selected = s.orientation == o, onClick = { core.updateSettings { it.copy(orientation = o) } }, label = { Text(o.wire.replaceFirstChar { it.uppercase() }) })
+                    FilterChip(selected = s.orientation == o, onClick = { core.setOrientation(o) }, label = { Text(orientationLabel(o)) })
                 }
             }
-            Text("Pick the way the phone is mounted. The screen and the agent's frames both face this way. Saved regions and baselines belong to one orientation, so set them again after a change.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Toggle("Auto-rotate when held sideways", s.autoOrientation) { v -> core.updateSettings { it.copy(autoOrientation = v) } }
+            Text("Pick the way the phone is mounted, or let it switch after resting sideways steadily for a few seconds (paused during recordings and guides). Saved regions, scale and baselines belong to one orientation.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             HorizontalDivider()
             Text("Power mode", fontWeight = FontWeight.SemiBold)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
