@@ -61,6 +61,7 @@ The frame data has the phone tilt from the gravity sensor. `pitch_deg` is -90 wh
 | Ask for a close-up that fills part of the frame | `lookout look detail=full guide_text="Chip side up" guide_fit=C2:F5` |
 | Show the person where to act | `lookout api POST /v1/point marks='[{"shape":"arrow","at":"C3"}]' text="Press this button" buttons='["Done"]'` |
 | Label what you do in the images | `lookout api POST /v1/caption text="sent M106" duration_ms=5000` |
+| Record a time-lapse (1 fps -> 30 fps) | `lookout api POST /v1/recordings fps=1 duration_ms=600000` |
 | Switch camera to landscape | `lookout api PUT /v1/camera orientation=landscape` |
 | Fetch an image a reply links to | `curl -o frame.jpg "<image_url>"` |
 | Get JSON and a link, not the image | `lookout look inline=false` |
