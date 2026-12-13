@@ -278,22 +278,22 @@ class CroppedReplaySource(
         val cropped = images.map { comp.crop(it, videoCrop) }
         val writer = LkClip.Writer(file)
         val start = clock.now()
-        val intervalUs = 1_000_000L / spec.fps
+        val intervalUs = kotlin.math.round(1_000_000.0 / spec.fps).toLong().coerceAtLeast(1L)
         recWriter = writer
         recEnd = onEnd
         recJob = scope.launch {
             var last = -1L
             while (isActive) {
-                val n = (clock.now() - start) * 1000 / intervalUs
+                val n = (clock.now() - start) * 1000L / intervalUs
                 if (n > last) {
                     val i = ((clock.now() - start) / 200L).toInt().mod(cropped.size)
                     writer.write(n * intervalUs, ops.encodeJpeg(cropped[i], 90))
                     last = n
                 }
-                kotlinx.coroutines.delay(maxOf(1L, ((last + 1) * intervalUs / 1000) - (clock.now() - start)))
+                kotlinx.coroutines.delay(maxOf(1L, ((last + 1) * intervalUs / 1000L) - (clock.now() - start)))
             }
         }
-        return RecordingStarted(start, cropped[0].width, cropped[0].height, spec.fps, 1, LkClip.EXTENSION, videoCrop)
+        return RecordingStarted(start, cropped[0].width, cropped[0].height, spec.fps, 1, LkClip.EXTENSION, videoCrop, playbackFps = spec.playbackFps)
     }
 
     override suspend fun stopRecording() {
@@ -338,7 +338,7 @@ class ScriptedClipSource(
         val first = frame(0)
         LkClip.Writer(file).use { w -> repeat(count) { w.write(it * 1_000_000L / fps, ops.encodeJpeg(frame(it), 95)) } }
         recEnd = onEnd
-        return RecordingStarted(System.currentTimeMillis(), first.width, first.height, fps, 1, LkClip.EXTENSION)
+        return RecordingStarted(System.currentTimeMillis(), first.width, first.height, fps.toDouble(), 1, LkClip.EXTENSION)
     }
 
     override suspend fun stopRecording() {
@@ -393,28 +393,33 @@ class TimelineSource(
         appliedFps = fps
         intervalMs = (1000.0 / fps).toLong()
     }
-    override fun recordingCaps() = RecordingCaps(listOf(30), VideoResolution.entries.map { it.wire })
+    override fun recordingCaps() = RecordingCaps(listOf(30), VideoResolution.entries.map { it.wire }, minFps = Recordings.MIN_FPS)
 
     override suspend fun startRecording(spec: RecordSpec, file: java.io.File, onEnd: (RecordingEnd) -> Unit): RecordingStarted {
         val writer = LkClip.Writer(file)
         val start = System.currentTimeMillis()
-        val intervalUs = 1_000_000L / spec.fps
+        val intervalUs = kotlin.math.round(1_000_000.0 / spec.fps).toLong().coerceAtLeast(1L)
+        val speed = spec.speed
         startedAt = start
         recWriter = writer
         recEnd = onEnd
         recJob = scope.launch {
             var last = -1L
+            var lastPtsUs = -1L
             while (isActive) {
-                val n = (System.currentTimeMillis() - start) * 1000 / intervalUs
+                val n = (System.currentTimeMillis() - start) * 1000L / intervalUs
                 if (n > last) {
-                    writer.write(n * intervalUs, ops.encodeJpeg(scene(n * intervalUs / 1000), 85))
+                    val captureUs = n * intervalUs
+                    val ptsUs = maxOf(lastPtsUs + 1L, kotlin.math.round(captureUs / speed).toLong())
+                    writer.write(ptsUs, ops.encodeJpeg(scene(captureUs / 1000L), 85))
                     last = n
+                    lastPtsUs = ptsUs
                 }
-                kotlinx.coroutines.delay(maxOf(1L, ((last + 1) * intervalUs / 1000) - (System.currentTimeMillis() - start)))
+                kotlinx.coroutines.delay(maxOf(1L, ((last + 1) * intervalUs / 1000L) - (System.currentTimeMillis() - start)))
             }
         }
         val first = scene(0)
-        return RecordingStarted(start, first.width, first.height, spec.fps, 1, LkClip.EXTENSION)
+        return RecordingStarted(start, first.width, first.height, spec.fps, 1, LkClip.EXTENSION, playbackFps = spec.playbackFps)
     }
 
     override suspend fun stopRecording() {
@@ -482,7 +487,7 @@ class AudioClipSource(
         LkClip.Writer(file).use { w -> repeat(count) { w.write(it * 1_000_000L / fps, ops.encodeJpeg(frame(it), 90)) } }
         if (spec.audio) audioIds += file.nameWithoutExtension
         recEnd = onEnd
-        return RecordingStarted(System.currentTimeMillis(), first.width, first.height, fps, 1, LkClip.EXTENSION, audio = spec.audio)
+        return RecordingStarted(System.currentTimeMillis(), first.width, first.height, fps.toDouble(), 1, LkClip.EXTENSION, audio = spec.audio)
     }
 
     override suspend fun stopRecording() {

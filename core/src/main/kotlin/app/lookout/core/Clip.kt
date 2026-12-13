@@ -20,9 +20,42 @@ enum class VideoResolution(val wire: String, val width: Int, val height: Int) {
 }
 
 @Serializable
-data class RecordingCaps(val fps: List<Int>, val resolutions: List<String>, val audio: Boolean = false)
+data class RecordingCaps(
+    val fps: List<Int>,
+    val resolutions: List<String>,
+    val audio: Boolean = false,
+    /** Lowest capture rate supported for time-lapse / low-fps recording, or null when only [fps] are supported. */
+    val minFps: Double? = null,
+) {
+    /** True when [rate] matches one of the lens's native hardware rates in [fps]. */
+    fun isNativeFps(rate: Double): Boolean = fps.any { kotlin.math.abs(it - rate) < 1e-6 }
 
-data class RecordSpec(val fps: Int, val resolution: VideoResolution, val audio: Boolean = false)
+    /** True when this source can record at [rate] fps. */
+    fun supportsFps(rate: Double): Boolean {
+        if (!rate.isFinite() || rate <= 0.0) return false
+        if (isNativeFps(rate)) return true
+        val maxNative = fps.maxOrNull()?.toDouble() ?: return false
+        return minFps != null && rate >= minFps && rate <= maxNative
+    }
+}
+
+/** Formats a frame rate cleanly: integers without ".0", decimals up to 3 places without trailing zeros. */
+fun formatFps(fps: Double): String {
+    val r = round3(fps)
+    val i = r.toLong()
+    if (r == i.toDouble()) return i.toString()
+    return "%.3f".format(java.util.Locale.US, r).trimEnd('0').trimEnd('.')
+}
+
+data class RecordSpec(
+    val fps: Double,
+    val resolution: VideoResolution,
+    val audio: Boolean = false,
+    val playbackFps: Double = fps,
+) {
+    val isTimelapse: Boolean get() = kotlin.math.abs(playbackFps - fps) > 1e-6
+    val speed: Double get() = playbackFps / fps
+}
 
 /**
  * What the source reports once the encoder is rolling. [startedAtMs] is the wall time of the first frame, within
@@ -32,11 +65,12 @@ data class RecordingStarted(
     val startedAtMs: Long,
     val width: Int,
     val height: Int,
-    val fps: Int,
+    val fps: Double,
     val precisionMs: Int,
     val extension: String,
     val videoCrop: NRect = NRect.FULL,
     val audio: Boolean = false,
+    val playbackFps: Double = fps,
 )
 
 /** How a recording ended. A null [error] means the file is complete. */

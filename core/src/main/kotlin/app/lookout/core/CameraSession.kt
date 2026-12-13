@@ -70,6 +70,7 @@ class CameraSession(
     @Volatile private var users = 0
     @Volatile private var holds = 0
     private val recordings = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile private var recordingFps = RECORDING_FPS
     @Volatile private var lastRequestAt: Long? = null
     @Volatile private var lastReleaseAt: Long? = null
     private var failures = 0
@@ -117,8 +118,12 @@ class CameraSession(
     /** Keeps the camera open (warm) for the length of [block], for waits and streams. */
     suspend fun <T> hold(block: suspend () -> T): T = enter(hold = true) { block() }
 
-    /** Like [hold], for a video recording: analysis frames come at [RECORDING_FPS], so the motion during it is sampled finely. */
-    suspend fun <T> holdForRecording(block: suspend () -> T): T {
+    /**
+     * Like [hold], for a video recording: analysis frames come at up to [RECORDING_FPS] (capped to [fps] so a
+     * long low-fps time-lapse does not burn CPU on unused preview frames).
+     */
+    suspend fun <T> holdForRecording(fps: Double = RECORDING_FPS, block: suspend () -> T): T {
+        recordingFps = fps
         recordings.incrementAndGet()
         try {
             return hold {
@@ -177,9 +182,10 @@ class CameraSession(
         val lastRel = lastReleaseAt
         if (!wantWarm && !busy && !preview && source.isOpen && (sleeping || lastRel == null || now - lastRel > COLD_IDLE_MS)) closeCamera()
         val recording = recordings.get() > 0
+        val recAnalysisFps = recordingFps.coerceIn(1.0, RECORDING_FPS)
         val fps = when {
-            status.read().thermal >= Thermal.MODERATE -> (if (recording) RECORDING_FPS else baseFps) / 2
-            recording -> RECORDING_FPS
+            status.read().thermal >= Thermal.MODERATE -> (if (recording) recAnalysisFps else baseFps) / 2
+            recording -> recAnalysisFps
             previewActive -> PREVIEW_FPS
             lastReq != null && now - lastReq < ACTIVE_WINDOW_MS -> ACTIVE_FPS
             else -> baseFps

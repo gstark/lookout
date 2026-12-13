@@ -25,6 +25,7 @@ import kotlinx.serialization.json.putJsonObject
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /** A resolved region: a registered ROI or an ad-hoc rect. */
 class RoiRef(val name: String?, val rect: NRect, val defaults: RoiDefaults?) {
@@ -340,8 +341,9 @@ class Tools(private val core: LookoutCore) {
 
     val record = Capability(
         "record",
-        "Record video of fast events (blink codes, a fall) or sound.",
-        "Record video at full frame rate, for events that look and wait_for miss: a servo sweep, an LED blink code, a part falling, a display glitch. " +
+        "Record video (fast events, time-lapses at low fps) or sound.",
+        "Record video at full frame rate for fast events (a servo sweep, an LED blink code, a part falling) or at a low frame rate (e.g. 1 or 0.2 fps) for time-lapses. " +
+            "Low-fps recordings default to ${Recordings.DEFAULT_PLAYBACK_FPS.toInt()} fps playback (sped-up time-lapse); pass playback_fps equal to fps for real-time playback. " +
             "start returns once the encoder runs, so trigger the event after it returns. " +
             "Call action=mark with a label as you act, or add marks later with at or marks (for example from a script log). " +
             "Then call wait_for(condition=recording_done), and clip to look closer. One recording at a time; look detail=full is unavailable while it runs. " +
@@ -349,10 +351,11 @@ class Tools(private val core: LookoutCore) {
             "At high fps, PWM-dimmed LEDs and screens can show bands or flicker; that comes from the camera, not the device.",
         listOf(
             Param("action", PType.STRING, "What to do.", required = true, enum = listOf("start", "mark", "stop", "list")),
-            Param("fps", PType.INTEGER, "For start: frames per second. Default 30. describe lists the rates this lens supports (usually 30 and 60)."),
+            Param("fps", PType.NUMBER, "For start: capture frames per second. Default 30. Supports native rates in describe (usually 30, 60) and any lower rate down to ${Recordings.MIN_FPS} for time-lapses (e.g. 1 or 0.2)."),
+            Param("playback_fps", PType.NUMBER, "For start: playback rate of the video file in fps (${Recordings.MIN_FPS}..${Recordings.MAX_PLAYBACK_FPS.toInt()}). Defaults to fps for native rates, or ${Recordings.DEFAULT_PLAYBACK_FPS.toInt()} for low-fps time-lapses. Set equal to fps for real-time playback."),
             Param("resolution", PType.STRING, "For start: video size. Default 1080p.", enum = VideoResolution.entries.map { it.wire }),
             Param("duration_ms", PType.INTEGER, "For start: length of the recording. Default ${Recordings.DEFAULT_DURATION_MS}, min ${Recordings.MIN_DURATION_MS}, no max. Free space on the phone is the limit."),
-            Param("audio", PType.BOOLEAN, "For start: also record sound. Default false. Needs \"Allow sound recording\" in Setup on the phone."),
+            Param("audio", PType.BOOLEAN, "For start: also record sound (real-time native fps only). Default false. Needs \"Allow sound recording\" in Setup on the phone."),
             roiParam.copy(description = "For start: the region that the motion score covers and that clip crops to by default. The video is never cropped."),
             Param("label", PType.STRING, "For start: a name for the recording. For mark: what you did, e.g. \"sent M106\"."),
             Param("at", PType.STRING, "For mark: when it happened, an ISO 8601 time or t_ms. Default now.", schema = markAtSchema),
@@ -1424,9 +1427,11 @@ class Tools(private val core: LookoutCore) {
                 if (duration < Recordings.MIN_DURATION_MS) {
                     throw LookoutError("invalid_param", 400, "duration_ms must be at least ${Recordings.MIN_DURATION_MS}")
                 }
-                val audio = a.bool("audio") == true
-                if (audio) rec.checkAudio()
-                val spec = RecordSpec(a.int("fps") ?: 30, VideoResolution.parse(a.string("resolution") ?: VideoResolution.FHD.wire), audio)
+                val fps = a.double("fps") ?: DEFAULT_RECORD_FPS
+                val caps = rec.caps
+                val playbackFps = a.double("playback_fps") ?: if (caps != null && caps.isNativeFps(fps)) fps else Recordings.DEFAULT_PLAYBACK_FPS
+                val spec = RecordSpec(fps, VideoResolution.parse(a.string("resolution") ?: VideoResolution.FHD.wire), a.bool("audio") == true, playbackFps)
+                rec.validate(spec)
                 val roi = resolveRoi(a.raw("roi"))
                 val guide = guide(a, "record")
                 suspend fun start(): CapResult {
@@ -1458,7 +1463,8 @@ class Tools(private val core: LookoutCore) {
                             put("state", r.state)
                             r.label?.let { put("label", it) }
                             put("started_at", isoTime(r.startedAt))
-                            put("fps", r.fps)
+                            put("fps", jsonNum(r.fps))
+                            if (r.isTimelapse) put("playback_fps", jsonNum(r.effectivePlaybackFps))
                             put("resolution", r.resolution)
                             if (r.audio) put("audio", true)
                             r.durationMs?.let { put("duration_ms", it) }
@@ -1511,9 +1517,14 @@ class Tools(private val core: LookoutCore) {
             put("height", r.height)
         }
         if (r.audio) put("audio", true)
+        if (r.isTimelapse) {
+            put("playback_fps", jsonNum(r.effectivePlaybackFps))
+            put("speed", jsonNum(r.speed))
+        }
         if (!r.videoCrop.isFull) put("video_crop", LookoutJson.encodeToJsonElement(r.videoCrop))
         r.roi?.let { put("roi", r.roiName?.let(::JsonPrimitive) ?: LookoutJson.encodeToJsonElement(it)) }
         r.durationMs?.let { put("duration_ms", it) }
+        r.videoDurationMs?.let { put("video_duration_ms", it) }
         r.frames?.let { put("frames", it) }
         r.actualFps?.let { put("actual_fps", it) }
         r.dropped?.takeIf { it > 0 }?.let { put("dropped", it) }
@@ -1540,11 +1551,19 @@ class Tools(private val core: LookoutCore) {
 
     /** The requested fps, resolution and duration that the recording did not reach. Unknown actual values count as different. */
     private fun requestedDiff(r: RecordingInfo): JsonObject = buildJsonObject {
-        if (r.actualFps?.roundToInt() != r.fps) put("fps", r.fps)
+        val fpsTol = min(0.5, r.fps * 0.1)
+        if (r.actualFps == null || kotlin.math.abs(r.actualFps - r.fps) > fpsTol) put("fps", jsonNum(r.fps))
         val res = VideoResolution.entries.firstOrNull { it.wire == r.resolution }
         if (res == null || maxOf(r.width, r.height) != res.width || minOf(r.width, r.height) != res.height) put("resolution", r.resolution)
         val d = r.durationMs
-        if (d == null || kotlin.math.abs(d - r.plannedMs) > DURATION_SLACK_FRAMES * 1000L / r.fps) put("duration_ms", r.plannedMs)
+        if (d == null || kotlin.math.abs(d - r.plannedMs) > (DURATION_SLACK_FRAMES * 1000.0 / r.fps).roundToLong()) put("duration_ms", r.plannedMs)
+    }
+
+    /** Integer JSON primitive for whole numbers, else rounded to 3 decimals. */
+    private fun jsonNum(v: Double): JsonPrimitive {
+        val r = round3(v)
+        val i = r.toLong()
+        return if (r == i.toDouble()) JsonPrimitive(i) else JsonPrimitive(r)
     }
 
     private class ClipSpec(
@@ -1677,7 +1696,7 @@ class Tools(private val core: LookoutCore) {
         return info.marks.groupBy({ idx.nearest(it.tMs + offsetMs) }, { it.label }).mapValues { it.value.joinToString(", ") }
     }
 
-    private fun frameMs(info: RecordingInfo): Double = ((1000.0 / (info.actualFps ?: info.fps.toDouble())) * 10).roundToInt() / 10.0
+    private fun frameMs(info: RecordingInfo): Double = ((1000.0 / (info.actualFps ?: info.fps)) * 10).roundToInt() / 10.0
 
     /** [n] frames from [window]: evenly spaced, or the strongest motion peaks (filled with even frames if there are few). */
     private fun pickFrames(idx: ClipIndex, window: List<Int>, n: Int, motion: Boolean): List<Int> {
@@ -1796,7 +1815,7 @@ class Tools(private val core: LookoutCore) {
             decodedLength = profile.size
             val toSource = length.toDouble() / profile.size
             val (f, best) = tracker.next(profile)
-            points += Track.Point((pts - idx.firstUs) / 1000, f?.pos?.times(toSource), f?.contrast ?: best)
+            points += Track.Point(idx.tMs(window[n]), f?.pos?.times(toSource), f?.contrast ?: best)
             if (stack != null) {
                 if (alongX) ops.drawImage(stack, ops.scale(img, length, 1), 0, n) else ops.drawImage(stack, ops.scale(img, 1, length), n, 0)
             }
@@ -1810,7 +1829,7 @@ class Tools(private val core: LookoutCore) {
         fun look(px: Double) = if (alongX) crop.x + (src.x + px) / vw * crop.w else crop.y + (src.y + px) / vh * crop.h
         val storedScale = if (spec.mmPerPx == null) validScale(info.lens, info.zoom) else null
         val mmPerPx = spec.mmPerPx ?: storedScale?.mmPerPx(vw, crop)
-        val result = Track.analyze(points, 1000.0 / (info.actualFps ?: info.fps.toDouble()), marks, mmPerPx, ::look, spec.raw)
+        val result = Track.analyze(points, 1000.0 / (info.actualFps ?: info.fps), marks, mmPerPx, ::look, spec.raw)
         val json = buildJsonObject {
             put("recording_id", info.id)
             put("mode", "track")
@@ -1841,22 +1860,23 @@ class Tools(private val core: LookoutCore) {
 
     private fun trace(info: RecordingInfo, idx: ClipIndex, window: List<Int>, roi: RoiRef?, spec: ClipSpec): CapResult {
         val videoRoi = info.videoRoi(roi?.rect)
-        val wanted = window.toHashSet().map { idx.ptsUs[it] }.toHashSet()
+        val wanted = window.associateBy { idx.ptsUs[it] }
         val samples = ArrayList<Trace.Sample>(window.size)
         core.recordings.decoder.decode(
             core.recordings.file(info), idx.ptsUs[window.first()], idx.ptsUs[window.last()],
             { pts -> if (pts in wanted) FrameRequest(videoRoi, TRACE_EDGE) else null },
         ) { pts, img ->
-            if (img == null || pts !in wanted) return@decode
+            val frameIdx = wanted[pts] ?: return@decode
+            if (img == null) return@decode
             val w = min(img.width, TRACE_EDGE)
             val h = min(img.height, TRACE_EDGE)
             val px = ops.argb(img, w, h)
             var r = 0L; var g = 0L; var b = 0L
             for (p in px) { r += (p shr 16) and 0xFF; g += (p shr 8) and 0xFF; b += p and 0xFF }
-            samples += Trace.Sample((pts - idx.firstUs) / 1000, (r / px.size).toInt(), (g / px.size).toInt(), (b / px.size).toInt())
+            samples += Trace.Sample(idx.tMs(frameIdx), (r / px.size).toInt(), (g / px.size).toInt(), (b / px.size).toInt())
         }
         if (samples.isEmpty()) throw LookoutError("clip_decode_failed", 500, "Could not decode frames from ${info.id}")
-        val result = Trace.analyze(samples, 1000.0 / (info.actualFps ?: info.fps.toDouble()), spec.threshold, spec.raw)
+        val result = Trace.analyze(samples, 1000.0 / (info.actualFps ?: info.fps), spec.threshold, spec.raw)
         return CapResult(buildJsonObject {
             put("recording_id", info.id)
             put("mode", "trace")
@@ -2404,6 +2424,10 @@ class Tools(private val core: LookoutCore) {
                 put("supported", caps != null)
                 caps?.let {
                     put("fps", LookoutJson.encodeToJsonElement(it.fps))
+                    it.minFps?.let { m ->
+                        put("min_fps", jsonNum(m))
+                        put("default_playback_fps", jsonNum(Recordings.DEFAULT_PLAYBACK_FPS))
+                    }
                     put("resolutions", LookoutJson.encodeToJsonElement(it.resolutions))
                 }
                 put("audio", core.recordings.audioAvailable)
@@ -2483,6 +2507,7 @@ class Tools(private val core: LookoutCore) {
         const val MAX_CLIP_TILES = 200
         /** A recording ends this many frames off its requested duration and still counts as the full length. */
         private const val DURATION_SLACK_FRAMES = 2
+        private const val DEFAULT_RECORD_FPS = 30.0
         private val TILE_COLUMNS = buildJsonArray { add("t_ms"); add("index"); add("motion") }
         private val ACTIVITY_COLUMNS = buildJsonArray { add("from_ms"); add("to_ms"); add("peak"); add("peak_ms") }
         /** Longest mark label on a clip tile. */

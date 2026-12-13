@@ -330,7 +330,7 @@ class ScaleTest {
                     cropped.forEachIndexed { i, f -> w.write(i * 1_000_000L / 30, AwtImageOps.encodeJpeg(f, 95)) }
                 }
                 recEnd = onEnd
-                return RecordingStarted(System.currentTimeMillis(), cropped[0].width, cropped[0].height, 30, 1, LkClip.EXTENSION, crop)
+                return RecordingStarted(System.currentTimeMillis(), cropped[0].width, cropped[0].height, 30.0, 1, LkClip.EXTENSION, crop)
             }
             override suspend fun stopRecording() {
                 recEnd?.invoke(RecordingEnd())

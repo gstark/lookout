@@ -116,6 +116,7 @@ import app.lookout.core.NRect
 import app.lookout.core.PointMark
 import app.lookout.core.PowerMode
 import app.lookout.core.RecordingInfo
+import app.lookout.core.formatFps
 import app.lookout.core.Roi
 import app.lookout.core.SteadyGate
 import app.lookout.core.Tools
@@ -591,7 +592,9 @@ private fun RecordingPanel(r: RecordingInfo, modifier: Modifier) {
         }
         Text(
             buildString {
-                append("${r.resolution} · ${r.fps} fps · ${"%.1f".format(r.plannedMs / 1000.0)} s")
+                append("${r.resolution} · ${formatFps(r.fps)}")
+                if (r.isTimelapse) append("→${formatFps(r.effectivePlaybackFps)}")
+                append(" fps · ${"%.1f".format(r.plannedMs / 1000.0)} s")
                 if (r.width > 0) append(" · ${r.width}×${r.height}")
                 if (r.audio) append(" · sound")
             },

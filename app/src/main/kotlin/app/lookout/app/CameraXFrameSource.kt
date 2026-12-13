@@ -60,10 +60,12 @@ import app.lookout.core.RawFrame
 import app.lookout.core.RecordSpec
 import app.lookout.core.RecordingCaps
 import app.lookout.core.RecordingEnd
+import app.lookout.core.Recordings
 import app.lookout.core.RecordingStarted
 import app.lookout.core.ScaleCalibration
 import app.lookout.core.Tilt
 import app.lookout.core.VideoResolution
+import app.lookout.core.formatFps
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -80,8 +82,10 @@ import java.io.File
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.round
+import kotlin.math.roundToInt
 
 /**
  * The real camera: CameraX ImageAnalysis for the stream and ImageCapture for stills, with Camera2
@@ -104,7 +108,7 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
     @Volatile private var targetRotation = Surface.ROTATION_0
     @Volatile private var meta = CameraMeta()
     @Volatile private var lenses: List<LensInfo> = emptyList()
-    @Volatile private var recording: Recording? = null
+    @Volatile private var activeStop: (() -> Unit)? = null
     private val gravity = GravityReader(context)
     private val gyro = GyroReader(context)
     private val analyzerExecutor = Executors.newSingleThreadExecutor()
@@ -159,11 +163,11 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
         provider?.let { p -> runCatching { lenses = p.availableCameraInfos.map(::lensInfo) } }
         // Rebind an open camera so the next frame faces the new way. A recording keeps its rotation
         // until it ends; the rebind after it uses the new one.
-        if (camera != null && recording == null) {
+        if (camera != null && activeStop == null) {
             scope.launch(Dispatchers.Main) {
                 val p = provider
                 val o = owner
-                if (p != null && o != null && camera != null && recording == null) runCatching { bind(p, o) }
+                if (p != null && o != null && camera != null && activeStop == null) runCatching { bind(p, o) }
             }
         }
     }
@@ -185,7 +189,7 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
 
     override suspend fun close() {
         gyro.stop()
-        recording?.stop()
+        activeStop?.invoke()
         withContext(Dispatchers.Main) {
             provider?.unbindAll()
             camera = null
@@ -199,7 +203,7 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
     /** Drops the binding without suspending. The service calls it on the main thread as it stops. */
     fun reset() {
         gyro.stop()
-        recording?.stop()
+        activeStop?.invoke()
         provider?.unbindAll()
         camera = null
         analysis = null
@@ -209,7 +213,7 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
     }
 
     override suspend fun captureStill(): RawFrame {
-        if (recording != null) throw LookoutError("recording_active", 409, "Stills are unavailable while a recording runs")
+        if (activeStop != null) throw LookoutError("recording_active", 409, "Stills are unavailable while a recording runs")
         val cap = capture ?: throw LookoutError("camera_closed", 503, "Camera is not open")
         val proxy = withTimeout(10_000) {
             suspendCancellableCoroutine { cont ->
@@ -229,7 +233,7 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
 
     override suspend fun apply(settings: CameraSettings): CameraSettings {
         val lensChanged = settings.lens != null && settings.lens != desired.lens
-        if (lensChanged && recording != null) throw LookoutError("recording_active", 409, "The lens cannot change while a recording runs")
+        if (lensChanged && activeStop != null) throw LookoutError("recording_active", 409, "The lens cannot change while a recording runs")
         if (settings.lens != null && lenses.isNotEmpty() && lenses.none { it.id == settings.lens }) {
             throw LookoutError("lens_not_found", 400, "No lens '${settings.lens}'. Lenses: ${lenses.joinToString { it.id }}")
         }
@@ -263,7 +267,7 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
             if (Quality.FHD in qualities) add(VideoResolution.FHD.wire)
         }
         val fps = RECORD_FPS.filter { fpsRange(info, it) != null }
-        return if (resolutions.isEmpty() || fps.isEmpty()) null else RecordingCaps(fps, resolutions, audio = true)
+        return if (resolutions.isEmpty() || fps.isEmpty()) null else RecordingCaps(fps, resolutions, audio = true, minFps = Recordings.MIN_FPS)
     }
 
     override fun audioPermitted(): Boolean =
@@ -275,17 +279,36 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
         return ranges.firstOrNull { it.lower == fps && it.upper == fps } ?: ranges.filter { it.upper == fps }.maxByOrNull { it.lower }
     }
 
+    private fun useNativeRecorder(info: CameraInfo, spec: RecordSpec): Boolean =
+        !spec.isTimelapse && RECORD_FPS.any { abs(it - spec.fps) < 1e-6 } && fpsRange(info, spec.fps.roundToInt()) != null
+
+    /** Picks a camera sensor frame rate range fast enough to sample [captureFps] cleanly. */
+    private fun timelapseCameraFpsRange(info: CameraInfo, captureFps: Double): Range<Int> {
+        val target = RECORD_FPS.firstOrNull { it >= captureFps && fpsRange(info, it) != null }
+            ?: RECORD_FPS.lastOrNull { fpsRange(info, it) != null }
+        return target?.let { fpsRange(info, it) }
+            ?: info.supportedFrameRateRanges.maxByOrNull { it.upper }
+            ?: throw LookoutError("invalid_param", 400, "This lens cannot record at ${formatFps(captureFps)} fps")
+    }
+
     override suspend fun startRecording(spec: RecordSpec, file: File, onEnd: (RecordingEnd) -> Unit): RecordingStarted {
+        val camInfo = camera?.cameraInfo ?: throw LookoutError("camera_closed", 503, "Camera is not open")
+        return if (useNativeRecorder(camInfo, spec)) startNativeRecording(spec, file, onEnd)
+        else startTimelapseRecording(spec, file, onEnd)
+    }
+
+    private suspend fun startNativeRecording(spec: RecordSpec, file: File, onEnd: (RecordingEnd) -> Unit): RecordingStarted {
         if (spec.audio && !audioPermitted()) {
             throw LookoutError("audio_permission", 403, "Microphone permission is missing. Grant the microphone permission to Lookout on the phone.")
         }
+        val nativeFps = spec.fps.roundToInt()
         val started = CompletableDeferred<Long>()
         val (vc, videoCrop) = withContext(Dispatchers.Main) {
             val p = provider ?: throw LookoutError("camera_closed", 503, "Camera is not open")
             val o = owner ?: throw LookoutError("service_stopped", 503, "The Lookout service is not running")
             val cam = camera ?: throw LookoutError("camera_closed", 503, "Camera is not open")
-            if (recording != null) throw LookoutError("recording_active", 409, "A recording is already running")
-            val range = fpsRange(cam.cameraInfo, spec.fps) ?: throw LookoutError("invalid_param", 400, "This lens cannot record at ${spec.fps} fps")
+            if (activeStop != null) throw LookoutError("recording_active", 409, "A recording is already running")
+            val range = fpsRange(cam.cameraInfo, nativeFps) ?: throw LookoutError("invalid_param", 400, "This lens cannot record at $nativeFps fps")
             val quality = if (spec.resolution == VideoResolution.HD) Quality.HD else Quality.FHD
             val recorder = Recorder.Builder()
                 .setQualitySelector(QualitySelector.from(quality, FallbackStrategy.lowerQualityOrHigherThan(quality)))
@@ -300,7 +323,7 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
                 bind(p, o, vc)
             } catch (e: Exception) {
                 runCatching { bind(p, o) }
-                throw LookoutError("recording_failed", 500, "The camera cannot record ${spec.resolution.wire} at ${spec.fps} fps here: ${e.message}")
+                throw LookoutError("recording_failed", 500, "The camera cannot record ${spec.resolution.wire} at $nativeFps fps here: ${e.message}")
             }
             vc to (analysis?.let { computeVideoCrop(it, vc) } ?: NRect.FULL)
         }
@@ -320,12 +343,12 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
                 }
                 pending = pending.withAudioEnabled()
             }
-            recording = pending.start(ContextCompat.getMainExecutor(context)) { e ->
+            val rec: Recording = pending.start(ContextCompat.getMainExecutor(context)) { e ->
                 when (e) {
                     is VideoRecordEvent.Start -> started.complete(System.currentTimeMillis())
                     is VideoRecordEvent.Finalize -> {
                         val error = if (e.hasError()) "Recorder error ${e.error}${e.cause?.message?.let { ": $it" } ?: ""}" else null
-                        recording = null
+                        activeStop = null
                         if (!started.isCompleted) started.completeExceptionally(LookoutError("recording_failed", 500, error ?: "The recording did not start"))
                         // Back to the normal use cases, so stills work again.
                         // Check again on the main thread: the session can close the camera first.
@@ -334,11 +357,12 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
                     }
                 }
             }
+            activeStop = { rec.stop() }
         }
         val t0 = try {
             withTimeout(START_TIMEOUT_MS) { started.await() }
         } catch (e: Exception) {
-            recording?.stop()
+            activeStop?.invoke()
             throw (e as? LookoutError) ?: LookoutError("recording_failed", 500, "The recording did not start: ${e.message}")
         }
         val res = vc.resolutionInfo
@@ -346,11 +370,71 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
         val turned = res != null && res.rotationDegrees % 180 != 0
         val w = size?.let { if (turned) it.height else it.width } ?: spec.resolution.width
         val h = size?.let { if (turned) it.width else it.height } ?: spec.resolution.height
-        return RecordingStarted(t0, w, h, spec.fps, TIME_PRECISION_MS, "mp4", videoCrop, audio = spec.audio)
+        return RecordingStarted(t0, w, h, spec.fps, TIME_PRECISION_MS, "mp4", videoCrop, audio = spec.audio, playbackFps = spec.playbackFps)
+    }
+
+    private suspend fun startTimelapseRecording(spec: RecordSpec, file: File, onEnd: (RecordingEnd) -> Unit): RecordingStarted {
+        val (vc, timelapse, videoCrop) = withContext(Dispatchers.Main) {
+            val p = provider ?: throw LookoutError("camera_closed", 503, "Camera is not open")
+            val o = owner ?: throw LookoutError("service_stopped", 503, "The Lookout service is not running")
+            val cam = camera ?: throw LookoutError("camera_closed", 503, "Camera is not open")
+            if (activeStop != null) throw LookoutError("recording_active", 409, "A recording is already running")
+            val range = timelapseCameraFpsRange(cam.cameraInfo, spec.fps)
+            var stopFn: (() -> Unit)? = null
+            val tl = TimelapseRecorder(file, spec) { end ->
+                if (activeStop === stopFn) activeStop = null
+                scope.launch(Dispatchers.Main) { if (camera != null) runCatching { bind(p, o) } }
+                onEnd(end)
+            }
+            stopFn = { tl.stop() }
+            val resSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                .setResolutionStrategy(ResolutionStrategy(Size(spec.resolution.width, spec.resolution.height), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
+                .build()
+            val vc = VideoCapture.Builder(tl)
+                .setResolutionSelector(resSelector)
+                .setTargetFrameRate(range)
+                .setTargetRotation(targetRotation)
+                .setVideoStabilizationEnabled(false)
+                .build()
+            activeStop = stopFn
+            try {
+                bind(p, o, vc)
+            } catch (e: Exception) {
+                if (activeStop === stopFn) activeStop = null
+                tl.stop()
+                runCatching { bind(p, o) }
+                throw LookoutError("recording_failed", 500, "The camera cannot record ${spec.resolution.wire} at ${formatFps(spec.fps)} fps here: ${e.message}")
+            }
+            Triple(vc, tl, analysis?.let { computeVideoCrop(it, vc) } ?: NRect.FULL)
+        }
+        val surfaceSize = try {
+            withTimeout(START_TIMEOUT_MS) { timelapse.surfaceReady.await() }
+        } catch (e: Exception) {
+            timelapse.stop()
+            throw (e as? LookoutError) ?: LookoutError("recording_failed", 500, "The time-lapse encoder did not start: ${e.message}")
+        }
+        withTimeoutOrNull(AE_SETTLE_MS) {
+            delay(200)
+            while (!meta.aeConverged) delay(50)
+        }
+        val res = vc.resolutionInfo
+        val rot = res?.rotationDegrees ?: 0
+        timelapse.begin(rot)
+        val t0 = try {
+            withTimeout(START_TIMEOUT_MS) { timelapse.started.await() }
+        } catch (e: Exception) {
+            timelapse.stop()
+            throw (e as? LookoutError) ?: LookoutError("recording_failed", 500, "The time-lapse recording did not start: ${e.message}")
+        }
+        val turned = rot % 180 != 0
+        val w = if (turned) surfaceSize.height else surfaceSize.width
+        val h = if (turned) surfaceSize.width else surfaceSize.height
+        return RecordingStarted(t0, w, h, spec.fps, TIME_PRECISION_MS, "mp4", videoCrop, audio = false, playbackFps = spec.playbackFps)
     }
 
     override suspend fun stopRecording() {
-        recording?.stop()
+        activeStop?.invoke()
     }
 
     /**
@@ -359,7 +443,7 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
      * to the Camera2 aspect-ratio center-crop rule on the real stream resolutions.
      */
     @SuppressLint("RestrictedApi")
-    private fun computeVideoCrop(analysis: ImageAnalysis, vc: VideoCapture<Recorder>): NRect {
+    private fun computeVideoCrop(analysis: ImageAnalysis, vc: VideoCapture<*>): NRect {
         val aRes = analysis.resolutionInfo ?: return NRect.FULL
         val vRes = vc.resolutionInfo ?: return NRect.FULL
         val aSize = aRes.resolution
@@ -401,7 +485,7 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
     }
 
     @SuppressLint("RestrictedApi")
-    private suspend fun bind(p: ProcessCameraProvider, owner: LifecycleOwner, videoCapture: VideoCapture<Recorder>? = null) {
+    private suspend fun bind(p: ProcessCameraProvider, owner: LifecycleOwner, videoCapture: VideoCapture<*>? = null) {
         p.unbindAll()
         val selector = desired.lens?.let { id ->
             CameraSelector.Builder().addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId == id } }.build()

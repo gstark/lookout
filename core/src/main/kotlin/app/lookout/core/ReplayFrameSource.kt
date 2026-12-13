@@ -66,7 +66,7 @@ class ReplayFrameSource(
     private var recEnd: ((RecordingEnd) -> Unit)? = null
 
     override fun recordingCaps(): RecordingCaps? =
-        if (ops == null) null else RecordingCaps(listOf(30, 60), VideoResolution.entries.map { it.wire })
+        if (ops == null) null else RecordingCaps(listOf(30, 60), VideoResolution.entries.map { it.wire }, minFps = Recordings.MIN_FPS)
 
     override suspend fun startRecording(spec: RecordSpec, file: java.io.File, onEnd: (RecordingEnd) -> Unit): RecordingStarted {
         val ops = ops ?: return super.startRecording(spec, file, onEnd)
@@ -74,23 +74,28 @@ class ReplayFrameSource(
         val comp = Compositor(ops)
         val writer = LkClip.Writer(file)
         val start = clock.now()
-        val intervalUs = 1_000_000L / spec.fps
+        val intervalUs = kotlin.math.round(1_000_000.0 / spec.fps).toLong().coerceAtLeast(1L)
+        val speed = spec.speed
         recWriter = writer
         recEnd = onEnd
         // Like a camera, it keeps to the frame clock and skips a frame when it falls behind.
         recJob = scope.launch {
             var last = -1L
+            var lastPtsUs = -1L
             while (isActive) {
-                val n = (clock.now() - start) * 1000 / intervalUs
+                val n = (clock.now() - start) * 1000L / intervalUs
                 if (n > last) {
-                    writer.write(n * intervalUs, ops.encodeJpeg(comp.fit(images[index()], spec.resolution.width), 80))
+                    val captureUs = n * intervalUs
+                    val ptsUs = maxOf(lastPtsUs + 1L, kotlin.math.round(captureUs / speed).toLong())
+                    writer.write(ptsUs, ops.encodeJpeg(comp.fit(images[index()], spec.resolution.width), 80))
                     last = n
+                    lastPtsUs = ptsUs
                 }
-                delay(maxOf(1L, ((last + 1) * intervalUs / 1000) - (clock.now() - start)))
+                delay(maxOf(1L, ((last + 1) * intervalUs / 1000L) - (clock.now() - start)))
             }
         }
         val img = images[0]
-        return RecordingStarted(start, img.width, img.height, spec.fps, 1, LkClip.EXTENSION)
+        return RecordingStarted(start, img.width, img.height, spec.fps, 1, LkClip.EXTENSION, playbackFps = spec.playbackFps)
     }
 
     override suspend fun stopRecording() {

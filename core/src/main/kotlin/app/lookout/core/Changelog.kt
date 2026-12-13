@@ -37,7 +37,7 @@ object Changelog {
                 "Results can name a better tool in hint, at most once per 10 minutes for each kind.",
                 "phone_grid in describe and image results: the 8x6 cells the person sees on the phone.",
                 "grid=8x6 on an roi or crop labels the full-frame cells, the same names as on the phone.",
-                "record has no max duration_ms; free space is the limit. describe drops max_duration_ms.",
+                "record: no max duration_ms; low fps down to 0.001 for time-lapses (playback_fps defaults to 30).",
             ),
         ),
         Entry("0.1.0", "2026-11-20", listOf("First release.")),

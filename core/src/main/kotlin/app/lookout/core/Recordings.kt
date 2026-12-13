@@ -40,7 +40,7 @@ data class RecordingInfo(
     /** recording, processing, ready or failed. */
     val state: String,
     val file: String,
-    val fps: Int,
+    val fps: Double,
     val resolution: String,
     val startedAt: Long,
     val plannedMs: Long,
@@ -70,9 +70,16 @@ data class RecordingInfo(
     /** The lens and zoom in effect at the start, for the stored scale. Null in a recording from before they were stored. */
     val lens: String? = null,
     val zoom: Double? = null,
+    /** Playback frame rate of the video file when it differs from capture [fps] (time-lapse). Null when 1:1 real-time. */
+    val playbackFps: Double? = null,
+    /** Playback duration of the video file when it differs from capture [durationMs]. Null when 1:1 real-time. */
+    val videoDurationMs: Long? = null,
 ) {
     val done: Boolean get() = state == "ready" || state == "failed"
     val truncated: Boolean get() = endedBy == "thermal" || endedBy == "error"
+    val effectivePlaybackFps: Double get() = playbackFps ?: fps
+    val isTimelapse: Boolean get() = playbackFps != null && abs(playbackFps - fps) > 1e-6
+    val speed: Double get() = effectivePlaybackFps / fps
 
     /** The time on this recording's timeline of the wall time [wallMs]. */
     fun tMs(wallMs: Long): Long = wallMs - startedAt
@@ -91,23 +98,29 @@ data class RecordingInfo(
     }
 }
 
-/** Per-frame data from the analysis pass. Times are presentation times in microseconds. */
+/**
+ * Per-frame data from the analysis pass. [ptsUs] are container presentation times in microseconds (used to seek and
+ * decode the file). [captureUs], when set for a sped-up time-lapse, are the real-world capture times in microseconds;
+ * otherwise [ptsUs] are also the capture times.
+ */
 @Serializable
-data class ClipIndex(val ptsUs: List<Long>, val motion: List<Double>) {
-    val firstUs: Long get() = ptsUs.firstOrNull() ?: 0L
+data class ClipIndex(val ptsUs: List<Long>, val motion: List<Double>, val captureUs: List<Long>? = null) {
+    private val timesUs: List<Long> get() = captureUs ?: ptsUs
+    val firstUs: Long get() = timesUs.firstOrNull() ?: 0L
 
-    fun tMs(i: Int): Long = (ptsUs[i] - firstUs) / 1000
+    fun tMs(i: Int): Long = (timesUs[i] - firstUs) / 1000
 
-    /** The index of the frame nearest to [tMs]. */
+    /** The index of the frame nearest to capture time [tMs]. */
     fun nearest(tMs: Long): Int {
+        val times = timesUs
         val target = firstUs + tMs * 1000
         var lo = 0
-        var hi = ptsUs.size - 1
+        var hi = times.size - 1
         while (lo < hi) {
             val mid = (lo + hi) / 2
-            if (ptsUs[mid] < target) lo = mid + 1 else hi = mid
+            if (times[mid] < target) lo = mid + 1 else hi = mid
         }
-        return if (lo > 0 && target - ptsUs[lo - 1] < ptsUs[lo] - target) lo - 1 else lo
+        return if (lo > 0 && target - times[lo - 1] < times[lo] - target) lo - 1 else lo
     }
 }
 
@@ -235,18 +248,35 @@ class Recordings(
         return synchronized(lock) { indexes.getOrPut(info.id) { idx } }
     }
 
-    /** Starts a recording and returns once the encoder is rolling. [lens] and [zoom] are the camera state in effect. */
-    suspend fun start(spec: RecordSpec, durationMs: Long, roi: RoiRef?, label: String?, lens: String?, zoom: Double?): RecordingInfo {
-        val dir = dir ?: throw unsupported()
-        val caps = source.recordingCaps() ?: throw unsupported()
-        if (spec.fps !in caps.fps) throw LookoutError("invalid_param", 400, "fps ${spec.fps} is not supported on this lens. Supported: ${caps.fps.joinToString()}")
+    /** Validates [spec] against the current source's capabilities. */
+    fun validate(spec: RecordSpec): RecordingCaps {
+        val caps = caps ?: throw unsupported()
+        if (!caps.supportsFps(spec.fps)) {
+            val supported = if (caps.minFps != null) "${formatFps(caps.minFps)}..${caps.fps.max()}" else caps.fps.joinToString()
+            throw LookoutError("invalid_param", 400, "fps ${formatFps(spec.fps)} is not supported on this lens. Supported: $supported")
+        }
+        if (!spec.playbackFps.isFinite() || spec.playbackFps < MIN_FPS || spec.playbackFps > MAX_PLAYBACK_FPS) {
+            throw LookoutError("invalid_param", 400, "playback_fps must be ${formatFps(MIN_FPS)}..${formatFps(MAX_PLAYBACK_FPS)}")
+        }
         if (spec.resolution.wire !in caps.resolutions) {
             throw LookoutError("invalid_param", 400, "resolution ${spec.resolution.wire} is not supported. Supported: ${caps.resolutions.joinToString()}")
         }
-        if (spec.audio) checkAudio()
+        if (spec.audio) {
+            if (spec.isTimelapse || !caps.isNativeFps(spec.fps)) {
+                throw LookoutError("invalid_param", 400, "audio is only supported for real-time recordings at ${caps.fps.joinToString()} fps")
+            }
+            checkAudio()
+        }
+        return caps
+    }
+
+    /** Starts a recording and returns once the encoder is rolling. [lens] and [zoom] are the camera state in effect. */
+    suspend fun start(spec: RecordSpec, durationMs: Long, roi: RoiRef?, label: String?, lens: String?, zoom: Double?): RecordingInfo {
+        val dir = dir ?: throw unsupported()
+        validate(spec)
         val thermal = device.read().thermal
         if (thermal >= Thermal.SEVERE) throw LookoutError("thermal", 503, "The phone is too hot to record. Try again later.")
-        if (thermal >= Thermal.MODERATE && spec.fps > 30) throw LookoutError("thermal", 503, "The phone is warm; record at 30 fps or less until it cools.")
+        if (thermal >= Thermal.MODERATE && spec.fps > 30.0) throw LookoutError("thermal", 503, "The phone is warm; record at 30 fps or less until it cools.")
         val scope = scope ?: throw LookoutError("not_started", 503, "Lookout is not running")
         val id = synchronized(lock) {
             active?.let { a ->
@@ -330,7 +360,7 @@ class Recordings(
         var endAt = 0L
         var samples: List<MotionSample> = emptyList()
         val info: RecordingInfo = try {
-            session.holdForRecording {
+            session.holdForRecording(spec.fps) {
                 val file = File(dir, "$id.tmp")
                 val started = try {
                     source.startRecording(spec, file) { ended.complete(it) }
@@ -339,11 +369,12 @@ class Recordings(
                     file.delete()
                     return@holdForRecording null
                 }
+                val playback = started.playbackFps.takeIf { abs(it - started.fps) > 1e-6 }
                 val first = RecordingInfo(
                     id = id, state = "recording", file = "$id.${started.extension}", fps = started.fps, resolution = spec.resolution.wire,
                     startedAt = started.startedAtMs, plannedMs = durationMs, label = label, roi = roi?.rect, roiName = roi?.name,
                     width = started.width, height = started.height, precisionMs = started.precisionMs, videoCrop = started.videoCrop,
-                    audio = started.audio, lens = lens, zoom = zoom,
+                    audio = started.audio, lens = lens, zoom = zoom, playbackFps = playback,
                 )
                 val motionRoi = try {
                     first.videoRoi(roi?.rect)?.within(first.videoCrop) ?: first.videoCrop
@@ -411,7 +442,10 @@ class Recordings(
         if (!f.exists() || f.length() == 0L) return@withContext info.copy(state = "failed", error = info.error ?: "The recording produced no file")
         try {
             val preview = samples.isNotEmpty()
-            val idx = if (preview) previewIndex(decoder.times(f), samples, info.startedAt) else exactIndex(info) { false }!!
+            val idx = if (preview) {
+                val pts = decoder.times(f)
+                previewIndex(pts, captureTimes(pts, info), samples, info.startedAt)
+            } else exactIndex(info) { false }!!
             if (idx.ptsUs.isEmpty()) return@withContext info.copy(state = "failed", error = info.error ?: "The recording has no frames")
             synchronized(lock) {
                 writeIndex(info.id, idx)
@@ -427,7 +461,7 @@ class Recordings(
     private fun exactIndex(info: RecordingInfo, stopIf: () -> Boolean): ClipIndex? {
         val pts = ArrayList<Long>()
         val motion = ArrayList<Double>()
-        val lag = max(1, info.fps / 10)
+        val lag = max(1, (info.fps / 10.0).toInt())
         val recent = ArrayDeque<GrayImage>()
         val videoRoi = info.videoRoi(info.roi)
         try {
@@ -443,22 +477,30 @@ class Recordings(
         } catch (_: Postponed) {
             return null
         }
-        return ClipIndex(pts, motion)
+        return ClipIndex(pts, motion, captureTimes(pts, info))
     }
 
     /** [info] with the frame count, duration, rate, dropped frames and activity of [idx]. */
     private fun summarize(info: RecordingInfo, idx: ClipIndex): RecordingInfo {
-        val pts = idx.ptsUs
+        val cap = idx.captureUs ?: idx.ptsUs
         val nominalUs = 1_000_000.0 / info.fps
-        val spanUs = pts.last() - pts.first()
+        val spanUs = cap.last() - cap.first()
         var dropped = 0
-        for (i in 1 until pts.size) dropped += max(0, ((pts[i] - pts[i - 1]) / nominalUs).roundToInt() - 1)
+        for (i in 1 until cap.size) dropped += max(0, ((cap[i] - cap[i - 1]) / nominalUs).roundToInt() - 1)
+        val rawFps = if (spanUs > 0) (cap.size - 1) * 1_000_000.0 / spanUs else info.fps
+        val actualFps = if (rawFps < 1.0) round3(rawFps) else (rawFps * 10).roundToInt() / 10.0
+        val videoDurationMs = if (info.isTimelapse) {
+            val playNominalUs = 1_000_000.0 / info.effectivePlaybackFps
+            ((idx.ptsUs.last() - idx.ptsUs.first() + playNominalUs) / 1000).roundToLong()
+        } else null
+        val gapMs = max(SEGMENT_GAP_MS, (1500.0 / info.fps).roundToLong())
         return info.copy(
-            frames = pts.size,
+            frames = cap.size,
             durationMs = ((spanUs + nominalUs) / 1000).roundToLong(),
-            actualFps = if (spanUs > 0) ((pts.size - 1) * 1_000_000.0 / spanUs * 10).roundToInt() / 10.0 else info.fps.toDouble(),
+            videoDurationMs = videoDurationMs,
+            actualFps = actualFps,
             dropped = dropped,
-            activity = segments(idx, motionThreshold()),
+            activity = segments(idx, motionThreshold(), gapMs),
         )
     }
 
@@ -579,6 +621,9 @@ class Recordings(
     companion object {
         const val MIN_DURATION_MS = 500L
         const val DEFAULT_DURATION_MS = 10_000L
+        const val MIN_FPS = 0.001
+        const val DEFAULT_PLAYBACK_FPS = 30.0
+        const val MAX_PLAYBACK_FPS = 60.0
         const val MAX_BYTES = 2_000_000_000L
         const val MAX_RECORDINGS = 50
         const val MIN_FREE_BYTES = 300_000_000L
@@ -596,26 +641,35 @@ class Recordings(
 
         /** About 0.15 bits per pixel per frame, which is near what phone H.264 encoders use. */
         fun estimateBytes(spec: RecordSpec, durationMs: Long): Long =
-            (spec.resolution.width.toLong() * spec.resolution.height * spec.fps * 0.15 / 8 * durationMs / 1000).toLong()
+            max(1_000_000L, (spec.resolution.width.toLong() * spec.resolution.height * spec.fps * 0.15 / 8 * durationMs / 1000).toLong())
+
+        /** Real-world capture times derived from container [ptsUs] for a sped-up time-lapse, or null when 1:1. */
+        fun captureTimes(ptsUs: List<Long>, info: RecordingInfo): List<Long>? {
+            if (!info.isTimelapse || ptsUs.isEmpty()) return null
+            val first = ptsUs.first()
+            val speed = info.speed
+            return ptsUs.map { first + ((it - first) * speed).roundToLong() }
+        }
 
         /**
-         * The index of a video with frame times [ptsUs]: each frame gets the motion of the analysis sample nearest
-         * to it in wall time. The first frame is at [startedAt].
+         * The index of a video with container frame times [ptsUs] (and optional real-world [captureUs]): each frame
+         * gets the motion of the analysis sample nearest to it in wall time. The first frame is at [startedAt].
          */
-        private fun previewIndex(ptsUs: List<Long>, samples: List<MotionSample>, startedAt: Long): ClipIndex {
+        private fun previewIndex(ptsUs: List<Long>, captureUs: List<Long>?, samples: List<MotionSample>, startedAt: Long): ClipIndex {
             val sorted = samples.sortedBy { it.atMs }
-            val first = ptsUs.firstOrNull() ?: 0L
+            val times = captureUs ?: ptsUs
+            val first = times.firstOrNull() ?: 0L
             var j = 0
-            val motion = ptsUs.map { p ->
+            val motion = times.map { p ->
                 val wall = startedAt + (p - first) / 1000
                 while (j + 1 < sorted.size && abs(sorted[j + 1].atMs - wall) <= abs(sorted[j].atMs - wall)) j++
                 sorted[j].motion
             }
-            return ClipIndex(ptsUs, motion)
+            return ClipIndex(ptsUs, motion, captureUs)
         }
 
         /** Joins frames whose motion passes [threshold] into segments. Keeps the strongest [MAX_SEGMENTS] in time order. */
-        fun segments(idx: ClipIndex, threshold: Double): List<ActivitySegment> {
+        fun segments(idx: ClipIndex, threshold: Double, gapMs: Long = SEGMENT_GAP_MS): List<ActivitySegment> {
             val out = mutableListOf<ActivitySegment>()
             var from = -1L
             var to = -1L
@@ -625,7 +679,7 @@ class Recordings(
                 val m = idx.motion[i]
                 if (m <= threshold) continue
                 val t = idx.tMs(i)
-                if (from >= 0 && t - to > SEGMENT_GAP_MS) {
+                if (from >= 0 && t - to > gapMs) {
                     out += ActivitySegment(from, to, round3(peak), peakMs)
                     from = -1
                 }

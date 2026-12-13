@@ -130,7 +130,7 @@ class RecordingTest {
         val rec = Recordings(source, core.session, core.device, core.events, core.detector, analyzed, LkClip.Decoder(AwtImageOps), Clock.SYSTEM, failDir, { 0.01 })
         rec.start(scope)
         try {
-            assertFailsWith<java.io.IOException> { rec.start(RecordSpec(30, VideoResolution.FHD), 1_000, null, null, null, null) }
+            assertFailsWith<java.io.IOException> { rec.start(RecordSpec(30.0, VideoResolution.FHD), 1_000, null, null, null, null) }
             kotlinx.coroutines.withTimeout(5_000) { analyzed.subscriptionCount.first { it == 0 } }
         } finally {
             runCatching { source.stopRecording() }
@@ -389,7 +389,7 @@ class RecordingTest {
 
     @Test fun summaryLeavesOutUsualValues() {
         val ready = RecordingInfo(
-            id = "r1", state = "ready", file = "r1.mp4", fps = 30, resolution = "1080p", startedAt = 0, plannedMs = 2_500,
+            id = "r1", state = "ready", file = "r1.mp4", fps = 30.0, resolution = "1080p", startedAt = 0, plannedMs = 2_500,
             width = 1080, height = 1920, durationMs = 2_510, frames = 75, actualFps = 29.97, dropped = 0, endedBy = "duration",
         )
         val full = core.tools.recordingJson(ready, ctx)
@@ -894,5 +894,107 @@ class RecordingTest {
             audioSource.close()
             audioDir.deleteRecursively()
         }
+    }
+
+    @Test fun timelapseDefaultsToSpedUpPlaybackAndKeepsRealCaptureTimes() = runBlocking<Unit> {
+        val desc = call("describe").json["recording"]!!.jsonObject
+        assertEquals(Recordings.MIN_FPS, desc["min_fps"]!!.jsonPrimitive.double)
+        assertEquals(30, desc["default_playback_fps"]!!.jsonPrimitive.int)
+
+        val t = timeline(preview = true, gated = false)
+        try {
+            // 1 fps capture for 3.2 s -> 4 frames at t = 0, 1000, 2000, 3000 ms, played back at 30 fps (30x).
+            val started = t.call("record", "action" to "start", "fps" to 1, "duration_ms" to 3_200, "label" to "print").json["recording"]!!.jsonObject
+            val id = started["recording_id"]!!.jsonPrimitive.content
+            assertEquals(30, started["playback_fps"]!!.jsonPrimitive.int)
+            assertEquals(30, started["speed"]!!.jsonPrimitive.int)
+            delay(200)
+            assertEquals(1.0, t.source.appliedFps, "low-fps recording keeps analysis fps low instead of 15")
+
+            val done = t.done(id, "exact" to true)["recording"]!!.jsonObject
+            assertEquals("ready", done["state"]!!.jsonPrimitive.content)
+            assertEquals(30, done["playback_fps"]!!.jsonPrimitive.int)
+            assertEquals(30, done["speed"]!!.jsonPrimitive.int)
+            assertTrue(done["frames"]!!.jsonPrimitive.int in 3..5, "frames ${done["frames"]}")
+            assertTrue(done["actual_fps"]!!.jsonPrimitive.double in 0.9..1.1, "actual_fps ${done["actual_fps"]}")
+            assertTrue(done["duration_ms"]!!.jsonPrimitive.long in 3_000..5_000, "capture duration ${done["duration_ms"]}")
+            assertTrue(done["video_duration_ms"]!!.jsonPrimitive.long in 80..200, "sped-up video duration ${done["video_duration_ms"]}")
+            assertNull(done["requested"]?.jsonObject?.get("fps"), "reached requested fps: ${done["requested"]}")
+            assertNull(done["requested"]?.jsonObject?.get("duration_ms"), "reached requested duration: ${done["requested"]}")
+
+            // Container PTS in the file are 30x compressed (~33 ms apart), while ClipIndex.tMs is real time (~1000 ms apart).
+            val info = t.core.recordings.get(id)
+            val pts = t.decoder.times(t.core.recordings.file(info))
+            assertTrue(pts.size >= 3)
+            assertTrue(pts[1] - pts[0] in 30_000..36_000, "container spacing ~33.3 ms: $pts")
+            val idx = t.core.recordings.index(info)
+            assertTrue(idx.tMs(1) in 990..1_010, "capture tMs(1) ~1000 ms: ${idx.tMs(1)}")
+
+            // Marks, clip at_ms, at_marks, and trace all operate on real capture time.
+            t.call("record", "action" to "mark", "recording_id" to id, "label" to "hand", "at" to 1_000)
+            val atMark = t.call("clip", "recording_id" to id, "at_marks" to true)
+            val markT = atMark.json.tileTimes().single()
+            assertTrue(markT in 990..1_010, "at_marks picked the t=1000 ms frame: $markT")
+
+            val trace = t.call("clip", "recording_id" to id, "mode" to "trace").json
+            assertTrue(trace["to_ms"]!!.jsonPrimitive.long >= 2_000, "trace uses capture time: $trace")
+
+            // record(action=list) reports capture fps and playback_fps.
+            val item = t.call("record", "action" to "list").json["recordings"]!!.jsonArray.single().jsonObject
+            assertEquals(1, item["fps"]!!.jsonPrimitive.int)
+            assertEquals(30, item["playback_fps"]!!.jsonPrimitive.int)
+        } finally {
+            t.close()
+        }
+    }
+
+    @Test fun fractionalFpsAndPlaybackFpsOverridesWork() = runBlocking<Unit> {
+        // Real-time low fps: fps=2, playback_fps=2 -> 1:1 playback, no timelapse fields in summary.
+        val rtStart = call("record", "action" to "start", "fps" to 2, "playback_fps" to 2, "duration_ms" to 1_600).json["recording"]!!.jsonObject
+        val rtId = rtStart["recording_id"]!!.jsonPrimitive.content
+        assertNull(rtStart["playback_fps"])
+        assertNull(rtStart["speed"])
+        val rtDone = call("wait_for", "condition" to "recording_done", "recording_id" to rtId, "sheet" to false, "timeout_ms" to 30_000).json["recording"]!!.jsonObject
+        assertEquals("ready", rtDone["state"]!!.jsonPrimitive.content)
+        assertNull(rtDone["playback_fps"])
+        assertNull(rtDone["video_duration_ms"])
+        assertTrue(rtDone["actual_fps"]!!.jsonPrimitive.double in 1.8..2.2, "actual_fps ${rtDone["actual_fps"]}")
+
+        // Fractional fps=0.5 (1 frame every 2 s) with custom playback_fps=15 (30x speed).
+        val fracStart = call("record", "action" to "start", "fps" to 0.5, "playback_fps" to 15, "duration_ms" to 2_500).json["recording"]!!.jsonObject
+        val fracId = fracStart["recording_id"]!!.jsonPrimitive.content
+        assertEquals(15, fracStart["playback_fps"]!!.jsonPrimitive.int)
+        assertEquals(30, fracStart["speed"]!!.jsonPrimitive.int)
+        val fracDone = call("wait_for", "condition" to "recording_done", "recording_id" to fracId, "sheet" to false, "timeout_ms" to 30_000).json["recording"]!!.jsonObject
+        assertEquals("ready", fracDone["state"]!!.jsonPrimitive.content)
+        assertEquals(2, fracDone["frames"]!!.jsonPrimitive.int)
+        assertEquals(0.5, fracDone["actual_fps"]!!.jsonPrimitive.double, 0.05)
+        assertTrue(fracDone["video_duration_ms"]!!.jsonPrimitive.long in 100..170, "2 frames at 15 fps = 133 ms: ${fracDone["video_duration_ms"]}")
+        assertNull(fracDone["requested"]?.jsonObject?.get("fps"), "fractional fps reached target: ${fracDone["requested"]}")
+        assertNull(fracDone["requested"]?.jsonObject?.get("duration_ms"), "fractional duration reached target: ${fracDone["requested"]}")
+    }
+
+    @Test fun timelapseValidationRejectsBadRatesAndAudio() = runBlocking<Unit> {
+        for (bad in listOf(0, -1, 0.0001, 120)) {
+            val e = assertFailsWith<LookoutError> { call("record", "action" to "start", "fps" to bad) }
+            assertEquals("invalid_param", e.code, "fps=$bad")
+        }
+        for (bad in listOf(0, -5, 120)) {
+            val e = assertFailsWith<LookoutError> { call("record", "action" to "start", "fps" to 1, "playback_fps" to bad) }
+            assertEquals("invalid_param", e.code, "playback_fps=$bad")
+        }
+        val audioErr = assertFailsWith<LookoutError> { call("record", "action" to "start", "fps" to 1, "audio" to true) }
+        assertEquals("invalid_param", audioErr.code)
+        assertTrue("audio" in audioErr.message!!, audioErr.message)
+    }
+
+    @Test fun lowFpsSegmentsJoinAdjacentActiveFrames() {
+        val pts = List(6) { it * 1_000_000L }
+        val motion = listOf(0.0, 0.2, 0.3, 0.25, 0.0, 0.2)
+        val segs = Recordings.segments(ClipIndex(pts, motion), 0.05, gapMs = 1_500L)
+        assertEquals(2, segs.size)
+        assertEquals(1_000L, segs[0].fromMs)
+        assertEquals(3_000L, segs[0].toMs)
+        assertEquals(5_000L, segs[1].fromMs)
     }
 }

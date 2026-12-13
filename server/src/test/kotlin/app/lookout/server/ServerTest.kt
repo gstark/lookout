@@ -129,6 +129,52 @@ class ServerTest {
         assertEquals(id, list.single().jsonObject["recording_id"]!!.jsonPrimitive.content)
     }
 
+    @Test fun timelapseRecordingOverRestAndMcp() = app {
+        val start = client.post("/v1/recordings") {
+            bearerAuth(token)
+            contentType(ContentType.Application.Json)
+            setBody("""{"fps":1,"duration_ms":2200}""")
+        }
+        assertEquals(HttpStatusCode.OK, start.status, start.bodyAsText())
+        val startRec = json(start.bodyAsText())["recording"]!!.jsonObject
+        val id = startRec["recording_id"]!!.jsonPrimitive.content
+        assertEquals("30", startRec["playback_fps"]!!.jsonPrimitive.content)
+        assertEquals("30", startRec["speed"]!!.jsonPrimitive.content)
+
+        val done = client.post("/v1/wait") {
+            bearerAuth(token)
+            contentType(ContentType.Application.Json)
+            setBody("""{"condition":"recording_done","recording_id":"$id","sheet":false,"timeout_ms":20000}""")
+        }
+        assertEquals(HttpStatusCode.OK, done.status, done.bodyAsText())
+        val rec = json(done.bodyAsText())["recording"]!!.jsonObject
+        assertEquals("ready", rec["state"]!!.jsonPrimitive.content)
+        assertTrue(rec["video_duration_ms"]!!.jsonPrimitive.content.toLong() < rec["duration_ms"]!!.jsonPrimitive.content.toLong())
+
+        // Fractional fps accepted over REST (including string-encoded numbers from the CLI).
+        val frac = client.post("/v1/recordings") {
+            bearerAuth(token)
+            contentType(ContentType.Application.Json)
+            setBody("""{"fps":"0.5","playback_fps":"15","duration_ms":"2200"}""")
+        }
+        assertEquals(HttpStatusCode.OK, frac.status, frac.bodyAsText())
+        val fracId = json(frac.bodyAsText())["recording"]!!.jsonObject["recording_id"]!!.jsonPrimitive.content
+        client.post("/v1/recordings/stop") { bearerAuth(token) }
+        val fracDone = client.post("/v1/wait") {
+            bearerAuth(token)
+            contentType(ContentType.Application.Json)
+            setBody("""{"condition":"recording_done","recording_id":"$fracId","sheet":false,"timeout_ms":20000}""")
+        }
+        assertEquals("ready", json(fracDone.bodyAsText())["recording"]!!.jsonObject["state"]!!.jsonPrimitive.content, fracDone.bodyAsText())
+
+        // MCP schema exposes fps and playback_fps as number.
+        val tools = json(rpc("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}""").bodyAsText())["result"]!!.jsonObject["tools"]!!.jsonArray
+        val recProps = tools.first { it.jsonObject["name"]!!.jsonPrimitive.content == "record" }
+            .jsonObject["inputSchema"]!!.jsonObject["properties"]!!.jsonObject
+        assertEquals("number", recProps["fps"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("number", recProps["playback_fps"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+    }
+
     @Test fun waitForRecordingDoneClipOverRestAndSchemas() = app {
         val start = client.post("/v1/recordings") { bearerAuth(token); contentType(ContentType.Application.Json); setBody("""{"fps":30,"duration_ms":800}""") }
         assertEquals(HttpStatusCode.OK, start.status, start.bodyAsText())
