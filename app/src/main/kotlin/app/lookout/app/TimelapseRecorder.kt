@@ -13,6 +13,7 @@ import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -45,6 +46,8 @@ import kotlin.math.roundToLong
 class TimelapseRecorder(
     private val file: File,
     private val spec: RecordSpec,
+    /** Camera sensor orientation in degrees (0, 90, 180, 270), used to undo Camera2's SurfaceTexture rotation. */
+    private val sensorRotationDegrees: Int,
     private val onEnd: (RecordingEnd) -> Unit,
 ) : VideoOutput {
     private val thread = HandlerThread("lookout-timelapse").apply { start() }
@@ -93,6 +96,15 @@ class TimelapseRecorder(
     private val intervalUs = (1_000_000.0 / spec.fps).roundToLong().coerceAtLeast(1L)
     private val speed = spec.speed
     private val texMatrix = FloatArray(16)
+    private val unrotateMatrix = FloatArray(16).apply {
+        Matrix.setIdentityM(this, 0)
+        if (sensorRotationDegrees % 360 != 0) {
+            Matrix.translateM(this, 0, 0.5f, 0.5f, 0f)
+            Matrix.rotateM(this, 0, -sensorRotationDegrees.toFloat(), 0f, 0f, 1f)
+            Matrix.translateM(this, 0, -0.5f, -0.5f, 0f)
+        }
+    }
+    private val finalTexMatrix = FloatArray(16)
     private val bufferInfo = MediaCodec.BufferInfo()
 
     override fun onSurfaceRequested(request: SurfaceRequest) {
@@ -195,7 +207,8 @@ class TimelapseRecorder(
             makeCurrent(encoderSurface)
             st.updateTexImage()
             st.getTransformMatrix(texMatrix)
-            drawFrame(texMatrix)
+            Matrix.multiplyMM(finalTexMatrix, 0, texMatrix, 0, unrotateMatrix, 0)
+            drawFrame(finalTexMatrix)
 
             val captureUs = slot * intervalUs
             val ptsUs = max(lastPtsUs + 1L, (captureUs / speed).roundToLong())

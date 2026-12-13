@@ -389,7 +389,7 @@ class CameraXFrameSource(private val context: Context) : FrameSource {
             if (activeStop != null) throw LookoutError("recording_active", 409, "A recording is already running")
             val range = timelapseCameraFpsRange(cam.cameraInfo, spec.fps)
             var stopFn: (() -> Unit)? = null
-            val tl = TimelapseRecorder(file, spec) { end ->
+            val tl = TimelapseRecorder(file, spec, cam.cameraInfo.sensorRotationDegrees) { end ->
                 if (activeStop === stopFn) activeStop = null
                 scope.launch(Dispatchers.Main) { if (camera != null) runCatching { bind(p, o) } }
                 onEnd(end)
